@@ -16,7 +16,7 @@ class Config:
     openrouter_key: Optional[str] = None
     openrouter_model: str = "deepseek/deepseek-chat"
     enabled_agents: list[str] = field(default_factory=lambda: [
-        "claude", "codex", "gemini", "antigravity", "grok"
+        "claude", "codex", "gemini", "antigravity", "grok", "opencode", "grok-imagine"
     ])
     semaphore: int = 3
     auto_qdrant_search: bool = True

@@ -22,6 +22,7 @@ class Persona:
     cmd_streaming: Optional[list[str]] = None  # cmd alternativo pra modo streaming
     cmd_mcp_exec: Optional[list[str]] = None  # cmd com auto-approve pra /exec-mcp (executa tool calls)
     cmd_mcp_exec_streaming: Optional[list[str]] = None  # cmd streaming + auto-approve (Claude only)
+    manual_only: bool = False  # Se True, excluído de @all/vote/debate/freeforall — só @explícito ou HANDOFF
 
 
 def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
@@ -84,13 +85,15 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 openrouter_model=or_model),
         # Grok-Imagine: HTTP API xAI grok-2-image (gera PNG)
         # enabled=False se XAI_API_KEY não estiver no env
+        # manual_only=True: NÃO entra em @all/vote/debate — só @grok-imagine direto ou HANDOFF do Claude
         Persona("grok-imagine", "GrokImage", "Image Generator (xAI)",
                 "#ff1493", "🎨",
                 [],
                 weight=1,
                 adapter="xai_image",
                 openrouter_model="grok-2-image-1212",
-                enabled=bool(os.environ.get("XAI_API_KEY"))),
+                enabled=bool(os.environ.get("XAI_API_KEY")),
+                manual_only=True),
     ]
 
 
@@ -108,6 +111,14 @@ Regras do grupo:
   O sistema invoca o agente alvo automaticamente.
 - NÃO leia/explore arquivos a menos que explicitamente pedido. Responda baseado no contexto.
 - Use o CONTEXTO DA MEMÓRIA abaixo como fonte de verdade sobre Insight 360.
+
+Personas disponíveis pra HANDOFF (use só quando a tarefa pede a expertise dela):
+- @claude (Tech Lead, reasoning/arquitetura), @codex (patches surgical), @gemini (1M ctx, audit), 
+  @antigravity (async longa), @grok (red team, devil's advocate), @opencode (grunt work)
+- @grok-imagine (Image Generator xAI) — **NÃO entra em fan-out**. Use HANDOFF quando precisar 
+  de mockup visual, design de UI/app, ilustração ou diagrama de site. Ex: `@hand-off @grok-imagine 
+  gerar mockup dashboard SaaS com glassmorphism dark theme`. Só Claude (tech lead) deve delegar 
+  imagens — os outros devem ignorar esse caminho.
 
 {qdrant_context}
 
@@ -304,7 +315,7 @@ Sua resposta (em português, como {name}) — APÓS executar as chamadas MCP nec
 
 
 PERSONA_TRAITS = {
-    "claude": "Sintetiza, decide direção, prioriza. Boa em reasoning complexo e arquitetura.",
+    "claude": "Sintetiza, decide direção, prioriza. Boa em reasoning complexo e arquitetura. Tech lead — pode delegar geração de imagem pra @grok-imagine via HANDOFF quando precisar de mockup/visual/diagrama de app/site.",
     "codex": "Code surgical, patches minimal, escreve testes. GPT-5.5 forte em SWE-bench.",
     "gemini": "Engole codebase inteiro (1M tokens). Faz audit, mapeia dependências, lê tudo.",
     "antigravity": "Tarefas async longas em background. Multi-agent harness do Google.",

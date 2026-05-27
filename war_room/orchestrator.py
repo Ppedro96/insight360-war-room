@@ -27,9 +27,9 @@ class ChatMessage:
         return f"[{self.ts.strftime('%H:%M')}] {self.sender}: {self.text}"
 
 
-MENTION_RE = re.compile(r"@(\w+)", re.IGNORECASE)
+MENTION_RE = re.compile(r"@([\w][\w-]*)", re.IGNORECASE)  # permite hífen (ex: @grok-imagine)
 HANDOFF_RE = re.compile(
-    r"@hand-?off\s+@(\w+)[\s:,\-]*([^@\n]*?)(?=(?:\s*@hand-?off)|$|\n)",
+    r"@hand-?off\s+@([\w][\w-]*)[\s:,]*([^@\n]*?)(?=(?:\s*@hand-?off)|$|\n)",
     re.IGNORECASE,
 )
 VOTE_RE = re.compile(
@@ -42,11 +42,13 @@ def parse_mentions(text: str, personas: list[Persona]) -> list[str]:
     # Remove patterns @hand-off @X antes pra evitar capturar "hand-off" e o agente
     cleaned = HANDOFF_RE.sub("", text)
     mentions = MENTION_RE.findall(cleaned.lower())
+    # @all NÃO inclui personas manual_only (grok-imagine, etc).
+    # @explícito (@grok-imagine) OU prefix match ainda incluem.
     keys = {p.key for p in personas if p.enabled}
     targets = set()
     for m in mentions:
         if m == "all":
-            return [p.key for p in personas if p.enabled]
+            return [p.key for p in personas if p.enabled and not p.manual_only]
         if m in keys:
             targets.add(m)
         else:
@@ -102,7 +104,14 @@ class Orchestrator:
         self.sem = asyncio.Semaphore(semaphore)
 
     def enabled(self) -> list[Persona]:
+        """Todas as personas habilitadas, incluindo manual_only.
+        Use fan_out_targets() pra exclusão automática em vote/debate/freeforall."""
         return [p for p in self.personas.values() if p.enabled]
+
+    def fan_out_targets(self) -> list[Persona]:
+        """Personas que entram em fan-out automático (@all, vote, debate, freeforall).
+        Exclui manual_only — essas só são invocadas explicitamente ou via HANDOFF."""
+        return [p for p in self.personas.values() if p.enabled and not p.manual_only]
 
     def post(self, msg: ChatMessage) -> None:
         self.history.append(msg)
@@ -170,7 +179,7 @@ class Orchestrator:
         Garante que pelo menos Claude responda se ninguém quiser.
         Yields ChatMessage só pros que NÃO mandaram /skip.
         """
-        targets = [p.key for p in self.enabled()]
+        targets = [p.key for p in self.fan_out_targets()]
         responded = []
 
         # Fan-out perguntando se contribuem
@@ -410,7 +419,7 @@ class Orchestrator:
 
     async def vote(self, proposta: str):
         """Yields votos à medida que chegam, mais resumo final no fim."""
-        targets = [p.key for p in self.enabled()]
+        targets = [p.key for p in self.fan_out_targets()]
         tasks = {asyncio.create_task(self.vote_one(k, proposta)): k
                  for k in targets}
         votes: dict[str, Optional[bool]] = {}
@@ -452,7 +461,7 @@ class Orchestrator:
         Round 2..N: cada agente vê respostas dos outros e refina.
         Síntese final por Claude.
         """
-        targets = [p.key for p in self.enabled()]
+        targets = [p.key for p in self.fan_out_targets()]
         positions: dict[str, str] = {}  # key -> última posição
 
         for r in range(1, rounds + 1):

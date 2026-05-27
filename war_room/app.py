@@ -60,9 +60,16 @@ class WarRoomApp(App):
         super().__init__()
         self.cfg = cfg
         personas = build_personas(cfg.openrouter_model)
-        # aplica enabled da config
+        # aplica enabled da config — mas respeita personas que se auto-desabilitam
+        # (ex: grok-imagine sem XAI_API_KEY no env)
+        import os as _os
         for p in personas:
-            p.enabled = p.key in cfg.enabled_agents
+            in_config = p.key in cfg.enabled_agents
+            # grok-imagine só liga se XAI_API_KEY existir + estiver na config
+            if p.key == "grok-imagine":
+                p.enabled = in_config and bool(_os.environ.get("XAI_API_KEY"))
+            else:
+                p.enabled = in_config
         self.orch = Orchestrator(personas, semaphore=cfg.semaphore, auto_save_qdrant=cfg.auto_qdrant_save)
         self.transcript = Transcript(self.orch.personas)
         self.pending: set[str] = set()
