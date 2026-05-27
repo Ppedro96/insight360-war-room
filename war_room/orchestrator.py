@@ -8,6 +8,7 @@ from war_room.personas import Persona
 from war_room.adapters import (
     invoke_agent, build_prompt, build_freeforall_prompt, build_handoff_prompt,
     build_vote_prompt, build_debate_prompt, build_synthesis_prompt,
+    build_mcp_exec_prompt,
 )
 from war_room.qdrant import fetch_context, memoria_salvar
 from war_room.personas import ROUTING_PROMPT, PLAN_PROMPT
@@ -377,6 +378,22 @@ class Orchestrator:
                 kind="chat",
             )
             return msg
+
+    # ===== MCP EXECUTION (força agente a usar MCPs disponíveis) =====
+
+    async def call_with_mcp_exec(self, key: str, sender: str, message: str,
+                                   qdrant_context: str = "",
+                                   on_event=None) -> ChatMessage:
+        """Invoca agente em modo MCP-exec: prompt força chamadas reais a MCPs.
+        Usa persona.cmd_mcp_exec quando disponível pra auto-aprovar tool calls."""
+        p = self.personas[key]
+        async with self.sem:
+            recent = build_recent_chat(self.history)
+            prompt = build_mcp_exec_prompt(p, recent, sender, message, qdrant_context)
+            text, dur, err = await invoke_agent(p, prompt, on_event=on_event, mcp_exec=True)
+            return ChatMessage(
+                sender=p.key, text=text or "", duration=dur, error=err,
+            )
 
     # ===== VOTE =====
 

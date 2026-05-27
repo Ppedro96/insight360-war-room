@@ -1,6 +1,8 @@
 """War Room — Textual TUI."""
+import json
 import time
 from datetime import datetime
+from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.containers import Vertical, Horizontal
 from textual.widgets import Header, Footer, Input, RichLog, Static
@@ -28,6 +30,8 @@ SLASH_HELP = """\
   [cyan]/whisper @agente msg[/cyan] → conversa privada (não vira contexto pros outros)
   [cyan]/runoff[/cyan]              → desempata último voto chamando só os do empate
   [cyan]/continue[/cyan]            → retoma último transcript como contexto
+  [cyan]/skill <nome>[/cyan]        → injeta SKILL.md no system prompt (/skill list, /skill clear)
+  [cyan]/exec-mcp @ag query[/cyan]  → força agente a usar MCPs (supabase/notion/qdrant)
   [cyan]/mode mention[/cyan]        → muda modo
   [cyan]/mode freeforall[/cyan]
   [cyan]/agents[/cyan]              → lista agentes ativos
@@ -67,6 +71,8 @@ class WarRoomApp(App):
         # Jobs background: id → {name, started_at, status, worker}
         self.jobs: dict[str, dict] = {}
         self._job_counter = 0
+        # Active skill (injetada no system prompt da próxima chamada)
+        self.active_skill: dict | None = None  # {name, path, content}
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -89,6 +95,13 @@ class WarRoomApp(App):
         self.query_one(Input).focus()
         # Timer pra spinner ao vivo (refresh elapsed time a cada 0.5s)
         self.set_interval(0.5, self._refresh_status)
+        # Carrega jobs persistidos (running -> marca como interrupted)
+        self._load_jobs()
+        interrupted = sum(1 for j in self.jobs.values() if j["status"] == "interrupted")
+        if interrupted:
+            log.write(f"[yellow]⚠ {interrupted} job(s) interrompido(s) por restart anterior — veja /jobs[/]")
+        # Recupera jobs persistidos (TTL 24h)
+        
 
 
     # ===== utils =====
@@ -138,6 +151,72 @@ class WarRoomApp(App):
         self.pending.discard(key)
         self.pending_started_at.pop(key, None)
         self._refresh_status()
+
+    # Regex pra detectar blocos diff/patch e SQL com syntax highlight
+    _CODE_BLOCK_RE = __import__('re').compile(
+        r'```(\w*)\n(.*?)```', __import__('re').DOTALL
+    )
+
+    def _render_text_with_diffs(self, text: str, agent_color: str) -> None:
+        """Escreve texto da reply detectando blocos ```diff/patch/sql/python``` 
+        e renderizando com syntax highlight via rich/markup."""
+        log = self.query_one("#chat", RichLog)
+        rest = text
+        for m in self._CODE_BLOCK_RE.finditer(text):
+            # Texto antes do bloco
+            before = rest[:rest.find(m.group(0))]
+            if before:
+                for line in before.splitlines():
+                    log.write(f"  [{agent_color}]│[/] {line}")
+            # Renderiza o bloco
+            lang = (m.group(1) or '').lower()
+            code = m.group(2)
+            self._render_code_block(lang, code, agent_color)
+            # Avança rest
+            rest = rest[rest.find(m.group(0)) + len(m.group(0)):]
+        # Resto após último bloco
+        for line in rest.splitlines():
+            log.write(f"  [{agent_color}]│[/] {line}")
+
+    def _render_code_block(self, lang: str, code: str, agent_color: str) -> None:
+        """Renderiza bloco de código com cores apropriadas."""
+        log = self.query_one("#chat", RichLog)
+        log.write(f"  [{agent_color}]│[/] [dim]```{lang or 'code'}[/]")
+        if lang in ("diff", "patch"):
+            for line in code.splitlines():
+                if line.startswith("+++") or line.startswith("---"):
+                    log.write(f"  [{agent_color}]│[/] [bold cyan]{self._escape_markup(line)}[/]")
+                elif line.startswith("@@"):
+                    log.write(f"  [{agent_color}]│[/] [bold magenta]{self._escape_markup(line)}[/]")
+                elif line.startswith("+"):
+                    log.write(f"  [{agent_color}]│[/] [green]{self._escape_markup(line)}[/]")
+                elif line.startswith("-"):
+                    log.write(f"  [{agent_color}]│[/] [red]{self._escape_markup(line)}[/]")
+                else:
+                    log.write(f"  [{agent_color}]│[/] [dim]{self._escape_markup(line)}[/]")
+        elif lang in ("sql",):
+            for line in code.splitlines():
+                # Keywords em destaque
+                import re as _re2
+                hl = _re2.sub(
+                    r'\b(SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|GROUP BY|ORDER BY|LIMIT|INSERT|UPDATE|DELETE|CREATE|TABLE|INDEX|VALUES|AND|OR|NOT|NULL|IS|AS)\b',
+                    lambda m: f"[bold blue]{m.group(0)}[/]",
+                    self._escape_markup(line),
+                    flags=_re2.IGNORECASE,
+                )
+                log.write(f"  [{agent_color}]│[/] {hl}")
+        elif lang in ("python", "py", "javascript", "js", "typescript", "ts", "bash", "sh", "yaml", "yml", "json"):
+            for line in code.splitlines():
+                log.write(f"  [{agent_color}]│[/] [#a8c5e0]{self._escape_markup(line)}[/]")
+        else:
+            for line in code.splitlines():
+                log.write(f"  [{agent_color}]│[/] [dim]{self._escape_markup(line)}[/]")
+        log.write(f"  [{agent_color}]│[/] [dim]```[/]")
+
+    @staticmethod
+    def _escape_markup(s: str) -> str:
+        """Escapa caracteres especiais do Rich markup pra evitar parse errors."""
+        return s.replace("[", "\\[").replace("]", "]")
 
     def _make_event_handler(self, agent_key: str):
         """Cria event handler async pra um agente específico — mostra tool_use/result inline."""
@@ -221,8 +300,7 @@ class WarRoomApp(App):
                 kind_tag = " [green bold][SÍNTESE][/]"
             log.write(f"\n[bold {p.color}][{ts}]  {p.emoji} {p.name}[/] "
                       f"[dim italic]{p.role}[/]{kind_tag}{meta}{err}")
-            for line in (msg.text or "(vazio)").splitlines():
-                log.write(f"  [{p.color}]│[/] {line}")
+            self._render_text_with_diffs(msg.text or "(vazio)", p.color)
         self.transcript.append(msg)
 
     def _write_system(self, text: str) -> None:
@@ -279,6 +357,18 @@ class WarRoomApp(App):
                 "ninguém foi mencionado. Use @nome, @all, /mode freeforall ou ative auto_routing."
             )
 
+    def _inject_skill(self, qdrant_ctx: str) -> str:
+        """Prefixa o contexto com a skill ativa, se houver."""
+        if not self.active_skill:
+            return qdrant_ctx
+        skill_block = (
+            f"[SKILL ATIVA: {self.active_skill['name']}]\n"
+            f"Você DEVE seguir as instruções desta skill ao produzir deliverables:\n\n"
+            f"{self.active_skill['content']}\n\n"
+            f"[FIM DA SKILL]\n\n"
+        )
+        return skill_block + qdrant_ctx
+
     async def _run_fanout(self, targets, sender, text):
         # 1. Busca Qdrant em paralelo (não bloqueia)
         qdrant_ctx = ""
@@ -291,12 +381,14 @@ class WarRoomApp(App):
             else:
                 self._write_system("✓ sem memórias relevantes (agentes respondem só com chat)")
 
+        # Injetar skill ativa (se houver)
+        qdrant_ctx = self._inject_skill(qdrant_ctx)
+
         # 2. Fan-out com contexto
         async for reply in self.orch.fan_out(targets, sender, text, qdrant_ctx, on_event_factory=self._make_event_handler):
             self.orch.post(reply)
             self._write_msg(reply)
             self._mark_done(reply.sender)
-            await self._process_handoffs(reply, text, qdrant_ctx)
             self._refresh_status()
             # Handoffs encadeados (se o agente passou pra outro)
             await self._process_handoffs(reply, text, qdrant_ctx)
@@ -311,6 +403,9 @@ class WarRoomApp(App):
             self._write_system(
                 f"✓ {n} memórias encontradas" if n else "✓ sem memórias relevantes"
             )
+
+        # Injetar skill ativa
+        qdrant_ctx = self._inject_skill(qdrant_ctx)
 
         # 2. Free-for-all: cada agente decide
         self._write_system("💬 modo livre — cada agente decide se contribui (silêncio é OK)")
@@ -339,6 +434,9 @@ class WarRoomApp(App):
             self._write_system(
                 f"✓ {n} memórias encontradas" if n else "✓ sem memórias relevantes"
             )
+
+        # Injetar skill ativa
+        qdrant_ctx = self._inject_skill(qdrant_ctx)
 
         # 2. Claude roteia
         self._write_system("🧭 roteando com Claude (Tech Lead)...")
@@ -487,6 +585,24 @@ class WarRoomApp(App):
                             exclusive=False, thread=False)
         elif cmd == "continue":
             self._load_last_transcript()
+        elif cmd == "skill":
+            self._handle_skill_cmd(arg)
+        elif cmd == "exec-mcp":
+            if not arg:
+                self._write_system("uso: /exec-mcp @agente <query>")
+                return
+            from war_room.orchestrator import parse_mentions
+            targets = parse_mentions(arg, list(self.orch.personas.values()))
+            if not targets:
+                self._write_system("precisa de @agente. Ex: /exec-mcp @claude liste tabelas wpp_*")
+                return
+            import re as _re
+            query = _re.sub(r"@\w+", "", arg).strip()
+            self._write_system(f"🔧 modo MCP-exec: {', '.join(targets)} vai USAR MCPs pra responder")
+            for k in targets:
+                self._mark_pending(k)
+            self.run_worker(self._run_mcp_exec(targets, query),
+                            exclusive=False, thread=False)
         else:
             self._write_system(f"comando desconhecido: /{cmd}. Use /help.")
 
@@ -599,6 +715,7 @@ class WarRoomApp(App):
             "result": None,
             "cancel": False,
         }
+        self._save_jobs()
         return job_id
 
     def _finish_job(self, job_id: str, status: str = "done", result: str = "") -> None:
@@ -606,6 +723,7 @@ class WarRoomApp(App):
             self.jobs[job_id]["status"] = status
             self.jobs[job_id]["ended_at"] = time.time()
             self.jobs[job_id]["result"] = result
+            self._save_jobs()
 
     def _list_jobs(self) -> None:
         if not self.jobs:
@@ -641,6 +759,57 @@ class WarRoomApp(App):
         j["cancel"] = True
         self._finish_job(job_id, "cancelled", "cancelado pelo usuário")
         self._write_system(f"⊘ job {job_id} marcado pra cancelar (efetivo no próximo step)")
+
+    # ===== JOBS PERSISTENCE =====
+
+    JOBS_FILE = Path.home() / ".config" / "war-room" / "jobs.json"
+    JOBS_TTL_HOURS = 24
+
+    def _save_jobs(self) -> None:
+        try:
+            self.JOBS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.JOBS_FILE.write_text(json.dumps(self.jobs, default=str, indent=2))
+        except Exception:
+            pass  # best-effort, não quebra a sessão
+
+    def _load_jobs(self) -> None:
+        if not self.JOBS_FILE.exists():
+            return
+        try:
+            data = json.loads(self.JOBS_FILE.read_text())
+        except Exception:
+            return
+        cutoff = time.time() - self.JOBS_TTL_HOURS * 3600
+        kept = 0
+        running_recovered = []
+        for jid, j in data.items():
+            # Drop jobs expirados
+            ts = j.get("started_at", 0)
+            try:
+                ts = float(ts)
+            except (TypeError, ValueError):
+                ts = 0
+            if ts < cutoff:
+                continue
+            # Jobs que ficaram "running" mas processo morreu: marcar como interrupted
+            if j.get("status") == "running":
+                j["status"] = "interrupted"
+                j["ended_at"] = time.time()
+                j["result"] = "processo encerrado antes de completar"
+                running_recovered.append(jid)
+            self.jobs[jid] = j
+            # Atualiza counter pra evitar colisão de IDs
+            try:
+                n = int(jid.replace("job", ""))
+                if n > self._job_counter:
+                    self._job_counter = n
+            except ValueError:
+                pass
+            kept += 1
+        if kept:
+            self._write_system(f"📂 {kept} job(s) carregados do disco")
+            if running_recovered:
+                self._write_system(f"   ⚠ {len(running_recovered)} estavam running e foram marcados como interrupted")
 
     async def _run_whisper(self, targets, msg):
         """Chamada privada: não posta no history (não vira contexto dos outros)."""
@@ -686,6 +855,33 @@ class WarRoomApp(App):
         if outcome != "AINDA EMPATE":
             self._last_vote_tied = None
 
+    async def _run_mcp_exec(self, targets, query):
+        """Roda call_with_mcp_exec em paralelo pros targets. Mostra tool calls inline."""
+        # 1. Qdrant
+        qdrant_ctx = ""
+        if self.cfg.auto_qdrant_search:
+            qdrant_ctx = await fetch_context(query, top_k=5, score_threshold=0.30)
+            n = qdrant_ctx.count("• (") if qdrant_ctx else 0
+            self._write_system(f"✓ {n} memórias Qdrant" if n else "✓ sem memórias")
+        qdrant_ctx = self._inject_skill(qdrant_ctx)
+
+        # 2. Fan-out via call_with_mcp_exec
+        import asyncio as _asyncio
+        tasks = {}
+        for k in targets:
+            handler = self._make_event_handler(k)
+            tasks[_asyncio.create_task(
+                self.orch.call_with_mcp_exec(k, "Pedro", query, qdrant_ctx, on_event=handler)
+            )] = k
+        for coro in _asyncio.as_completed(tasks):
+            reply = await coro
+            self.orch.post(reply)
+            self._write_msg(reply)
+            self._mark_done(reply.sender)
+            # Handoffs em mcp-exec também
+            if reply.kind == "chat":
+                await self._process_handoffs(reply, query, qdrant_ctx)
+
     def _load_last_transcript(self) -> None:
         """Carrega último transcript salvo e injeta no orch.history (read-only context)."""
         from pathlib import Path
@@ -712,6 +908,125 @@ class WarRoomApp(App):
             self._write_system(f"✓ últimos 3KB injetados no contexto. Agentes verão isso na próxima msg.")
             return
         self._write_system("nenhum transcript anterior encontrado.")
+
+    # ===== SKILL BRIDGE =====
+
+    SKILL_SEARCH_PATHS = [
+        Path.home() / "insight360" / "skills",
+        Path.home() / ".config" / "Claude" / "local-agent-mode-sessions" / "skills-plugin",
+    ]
+
+    def _find_skill(self, name: str) -> Path | None:
+        """Procura SKILL.md em múltiplos paths conhecidos. Suporta match exato e prefixo.
+        Usa iterdir + rglob fallback porque rglob não segue symlinks de DIR."""
+        name = name.lower()
+        candidates = []
+        for base in self.SKILL_SEARCH_PATHS:
+            if not base.exists():
+                continue
+            # 1. iterdir direto (segue symlinks de DIR)
+            try:
+                for child in base.iterdir():
+                    if child.is_dir() or child.is_symlink():
+                        skill_md = child / "SKILL.md"
+                        if skill_md.exists():
+                            parent_name = child.name.lower()
+                            if parent_name == name:
+                                return skill_md
+                            if parent_name.startswith(name):
+                                candidates.append((parent_name, skill_md))
+            except OSError:
+                pass
+            # 2. rglob como fallback (pega skills em subdirs profundos como Claude config)
+            try:
+                for skill_md in base.rglob("SKILL.md"):
+                    parent_name = skill_md.parent.name.lower()
+                    if parent_name == name:
+                        return skill_md
+                    if parent_name.startswith(name):
+                        candidates.append((parent_name, skill_md))
+            except OSError:
+                pass
+        if len(candidates) == 1:
+            return candidates[0][1]
+        if candidates:
+            candidates.sort(key=lambda c: len(c[0]))
+            return candidates[0][1]
+        return None
+
+    def _list_skills(self) -> list[tuple[str, Path]]:
+        """Lista todas as skills disponíveis com path.
+        Combina iterdir + rglob pra pegar tanto symlinks de DIR quanto subdirs profundos."""
+        seen_names = set()
+        result = []
+        for base in self.SKILL_SEARCH_PATHS:
+            if not base.exists():
+                continue
+            # iterdir primeiro (symlinks de DIR)
+            try:
+                for child in base.iterdir():
+                    if child.is_dir() or child.is_symlink():
+                        skill_md = child / "SKILL.md"
+                        if skill_md.exists() and child.name not in seen_names:
+                            seen_names.add(child.name)
+                            result.append((child.name, skill_md))
+            except OSError:
+                pass
+            # rglob (subdirs)
+            try:
+                for skill_md in base.rglob("SKILL.md"):
+                    name = skill_md.parent.name
+                    if name not in seen_names:
+                        seen_names.add(name)
+                        result.append((name, skill_md))
+            except OSError:
+                pass
+        return sorted(result, key=lambda x: x[0])
+
+    def _handle_skill_cmd(self, arg: str) -> None:
+        arg = arg.strip()
+        if not arg or arg == "list":
+            skills = self._list_skills()
+            if not skills:
+                self._write_system("nenhuma SKILL.md encontrada nos paths conhecidos.")
+                return
+            log = self.query_one("#chat", RichLog)
+            log.write("\n[bold cyan]═══ SKILLS DISPONÍVEIS ═══[/]")
+            for name, path in skills:
+                active = " [green](ativa)[/]" if self.active_skill and self.active_skill["name"] == name else ""
+                log.write(f"  • [bold]{name}[/]{active}  [dim]{path}[/]")
+            log.write("\n[dim]Use /skill <nome> pra ativar, /skill clear pra remover.[/]")
+            return
+
+        if arg == "clear":
+            if self.active_skill:
+                self._write_system(f"🧹 skill '{self.active_skill['name']}' removida do contexto")
+                self.active_skill = None
+            else:
+                self._write_system("nenhuma skill ativa.")
+            return
+
+        # Carrega skill por nome
+        path = self._find_skill(arg)
+        if not path:
+            self._write_system(f"skill '{arg}' não encontrada. Use /skill list pra ver disponíveis.")
+            return
+        try:
+            content = path.read_text(encoding="utf-8")
+        except Exception as e:
+            self._write_system(f"erro lendo {path}: {e}")
+            return
+        skill_name = path.parent.name
+        self.active_skill = {
+            "name": skill_name,
+            "path": str(path),
+            "content": content,
+        }
+        size_kb = len(content) / 1024
+        self._write_system(
+            f"📚 skill '[bold]{skill_name}[/]' carregada ({size_kb:.1f}KB) — "
+            f"injetada no system prompt das próximas chamadas"
+        )
 
     async def _run_exec_tracked(self, job_id: str):
         """execute_plan tracked como job — checa cancel entre steps."""

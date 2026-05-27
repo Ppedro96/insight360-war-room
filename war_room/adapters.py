@@ -10,6 +10,7 @@ from war_room.personas import (
     Persona, SYSTEM_PROMPT_TEMPLATE, PERSONA_TRAITS,
     VOTE_PROMPT_TEMPLATE, DEBATE_PROMPT_TEMPLATE, SYNTHESIS_PROMPT,
     FREEFORALL_PROMPT_TEMPLATE, HANDOFF_PROMPT_TEMPLATE,
+    MCP_EXEC_PROMPT_TEMPLATE,
 )
 
 # Sandbox dir: dir vazio pra CLIs não auto-explorarem nada
@@ -55,6 +56,30 @@ def build_handoff_prompt(persona: Persona, recent_chat: str,
         from_agent=from_agent,
         handoff_reason=handoff_reason,
         original_message=original_message,
+    )
+
+
+# Lista padrão de MCPs configurados nos CLIs (formato display)
+DEFAULT_MCP_LIST = """- qdrant-insight: memoria_buscar(query, top_k) | memoria_salvar(conteudo, projeto, tipo)
+  → use pra buscar/salvar contexto da Insight 360
+- supabase: list_tables | execute_sql | get_logs | list_migrations
+  → projects: your-supabase-ref (IGComment+WPP+SMS), your-supabase-ref-2 (POOL)
+- notion: notion-search | notion-fetch | notion-create-pages
+  → DB Tarefas Geral: your-notion-db-id"""
+
+
+def build_mcp_exec_prompt(persona: Persona, recent_chat: str, sender: str,
+                           message: str, qdrant_context: str = "",
+                           mcp_list: str = DEFAULT_MCP_LIST) -> str:
+    return MCP_EXEC_PROMPT_TEMPLATE.format(
+        name=persona.name,
+        role=persona.role,
+        persona_traits=PERSONA_TRAITS.get(persona.key, ""),
+        qdrant_context=qdrant_context or "(sem contexto Qdrant relevante)",
+        recent_chat=recent_chat or "(início da sessão)",
+        sender=sender,
+        message=message,
+        mcp_list=mcp_list,
     )
 
 
@@ -137,12 +162,15 @@ async def invoke_subprocess(
     persona: Persona,
     prompt: str,
     cwd: Optional[str] = None,
+    cmd_override: Optional[list[str]] = None,
 ) -> tuple[str, float, Optional[str]]:
-    """Subprocess CLI headless rodando em sandbox dir vazio."""
+    """Subprocess CLI headless rodando em sandbox dir vazio.
+    cmd_override: substitui persona.cmd (usado por /exec-mcp).
+    """
     env = os.environ.copy()
     if persona.extra_env:
         env.update(persona.extra_env)
-    cmd = list(persona.cmd) + [prompt]
+    cmd = list(cmd_override or persona.cmd) + [prompt]
     start = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -181,6 +209,7 @@ async def invoke_subprocess_streaming(
     prompt: str,
     on_event: Callable[[str, dict], Awaitable[None]],
     cwd: Optional[str] = None,
+    cmd_override: Optional[list[str]] = None,
 ) -> tuple[str, float, Optional[str]]:
     """Roda CLI com --output-format=stream-json e emite eventos por linha.
     Eventos emitidos:
@@ -190,6 +219,9 @@ async def invoke_subprocess_streaming(
       - ("text", {"chunk": "..."})  — chunk de resposta final
     Retorna (texto_final, duracao, erro).
     """
+    if cmd_override:
+        # /exec-mcp: cmd_override força modo não-streaming pra preservar exit codes
+        return await invoke_subprocess(persona, prompt, cwd=cwd, cmd_override=cmd_override)
     env = os.environ.copy()
     if persona.extra_env:
         env.update(persona.extra_env)
@@ -285,10 +317,14 @@ async def invoke_agent(
     cwd: Optional[str] = None,
     extra_env: Optional[dict] = None,
     on_event: Optional[Callable[[str, dict], Awaitable[None]]] = None,
+    mcp_exec: bool = False,
 ) -> tuple[str, float, Optional[str]]:
+    """mcp_exec=True faz usar persona.cmd_mcp_exec (auto-approve tool calls)."""
     if persona.adapter == "openrouter":
+        # OpenRouter não tem MCP — em /exec-mcp ele responde "sem MCPs"
         return await invoke_openrouter(persona, prompt)
-    # Streaming só quando: persona suporta E callback foi passado
-    if persona.stream_tools and on_event is not None:
+    cmd_override = persona.cmd_mcp_exec if (mcp_exec and persona.cmd_mcp_exec) else None
+    # Streaming só quando: persona suporta E callback foi passado E não tem cmd_override
+    if persona.stream_tools and on_event is not None and cmd_override is None:
         return await invoke_subprocess_streaming(persona, prompt, on_event, cwd=cwd)
-    return await invoke_subprocess(persona, prompt, cwd=cwd)
+    return await invoke_subprocess(persona, prompt, cwd=cwd, cmd_override=cmd_override)

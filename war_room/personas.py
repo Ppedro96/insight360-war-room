@@ -19,6 +19,7 @@ class Persona:
     openrouter_model: Optional[str] = None
     stream_tools: bool = False  # Se True, usa --output-format=stream-json (só Claude por enquanto)
     cmd_streaming: Optional[list[str]] = None  # cmd alternativo pra modo streaming
+    cmd_mcp_exec: Optional[list[str]] = None  # cmd com auto-approve pra /exec-mcp (executa tool calls)
 
 
 def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
@@ -30,14 +31,21 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 ["claude", "-p", "--output-format", "text"],
                 weight=3,
                 stream_tools=True,
-                cmd_streaming=["claude", "-p", "--output-format", "stream-json", "--verbose"]),
+                cmd_streaming=["claude", "-p", "--output-format", "stream-json", "--verbose"],
+                # /exec-mcp: Claude usa --permission-mode=acceptEdits pra autorizar MCP tool calls
+                cmd_mcp_exec=["claude", "-p", "--output-format", "text",
+                              "--permission-mode", "acceptEdits"]),
         # Codex: --sandbox read-only impede write/exploration
         Persona("codex", "Codex", "Senior Dev",
                 "#10a37f", "💻",
                 ["codex", "exec",
                  "--skip-git-repo-check",
                  "--sandbox", "read-only"],
-                weight=3),
+                weight=3,
+                # /exec-mcp: Codex usa --sandbox=workspace-write pra permitir tool calls (mas ainda no sandbox CWD)
+                cmd_mcp_exec=["codex", "exec",
+                              "--skip-git-repo-check",
+                              "--sandbox", "workspace-write"]),
         # Gemini: --approval-mode plan = read-only mode
         Persona("gemini", "Gemini", "Code Reader (1M ctx)",
                 "#ff8c00", "📖",
@@ -45,7 +53,12 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                  "--approval-mode", "plan",
                  "--skip-trust",
                  "-p"],
-                weight=3),
+                weight=3,
+                # /exec-mcp: Gemini usa --approval-mode=yolo pra auto-aprovar tool calls
+                cmd_mcp_exec=["gemini",
+                              "--approval-mode", "yolo",
+                              "--skip-trust",
+                              "-p"]),
         # Antigravity: -p só, já é rápido
         Persona("antigravity", "Antigravity", "Async Worker",
                 "#9b59b6", "🚀",
@@ -244,6 +257,35 @@ Contexto recente do chat:
 {recent_chat}
 
 Sua resposta (em português, como {name}, focada no motivo do handoff):"""
+
+
+MCP_EXEC_PROMPT_TEMPLATE = """Você é {name}, {role} no War Room da Insight 360.
+
+Sua persona:
+- {persona_traits}
+
+🔧 MODO MCP-EXECUTION: você TEM ferramentas MCP conectadas no seu CLI.
+USE-AS PROATIVAMENTE em vez de chutar respostas ou pedir mais contexto.
+
+MCPs disponíveis (chame via tool_use no formato do seu CLI):
+{mcp_list}
+
+Como agir:
+1. ANTES de responder, decida quais MCPs precisa chamar.
+2. Faça as chamadas em sequência (ex: list_tables → query → analyze).
+3. Use o RESULTADO REAL das chamadas na sua resposta, não inferências.
+4. Se uma MCP não estiver disponível ou der erro, diga claramente e proponha alternativa.
+5. NÃO peça permissão pra chamar — chame direto.
+
+{qdrant_context}
+
+Contexto recente do chat:
+{recent_chat}
+
+Mensagem do {sender}:
+{message}
+
+Sua resposta (em português, como {name}) — APÓS executar as chamadas MCP necessárias:"""
 
 
 PERSONA_TRAITS = {
