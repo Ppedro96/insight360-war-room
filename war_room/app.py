@@ -32,6 +32,8 @@ SLASH_HELP = """\
   [cyan]/continue[/cyan]            → retoma último transcript como contexto
   [cyan]/skill <nome>[/cyan]        → injeta SKILL.md no system prompt (/skill list, /skill clear)
   [cyan]/exec-mcp @ag query[/cyan]  → força agente a usar MCPs (supabase/notion/qdrant)
+  [cyan]/sync[/cyan]                → git pull + hot reload (personas/adapters/orch) sem perder chat
+  [cyan]/sync check[/cyan]          → mostra HEAD atual + se há atualizações remotas
   [cyan]/mode mention[/cyan]        → muda modo
   [cyan]/mode freeforall[/cyan]
   [cyan]/agents[/cyan]              → lista agentes ativos
@@ -594,6 +596,10 @@ class WarRoomApp(App):
             self._load_last_transcript()
         elif cmd == "skill":
             self._handle_skill_cmd(arg)
+        elif cmd == "sync":
+            self.run_worker(self._handle_sync(arg.strip()),
+                            exclusive=False, thread=False)
+            return
         elif cmd == "exec-mcp":
             if not arg:
                 self._write_system("uso: /exec-mcp @agente <query>")
@@ -888,6 +894,199 @@ class WarRoomApp(App):
             # Handoffs em mcp-exec também
             if reply.kind == "chat":
                 await self._process_handoffs(reply, query, qdrant_ctx)
+
+    # ===== SYNC (git pull + hot reload sem perder chat) =====
+
+    async def _handle_sync(self, arg: str) -> None:
+        """Sincroniza war-room com GitHub e recarrega módulos em runtime.
+        
+        /sync       → git pull --ff-only + reload personas/adapters/orchestrator
+        /sync check → mostra HEAD local + se há commits remotos
+        
+        IMPORTANTE: app.py não pode ser recarregado em runtime (é a classe que
+        está executando agora). Se /sync detectar mudanças em app.py, avisa
+        Pedro pra fazer restart manual (Ctrl+C + ./run.sh).
+        """
+        import asyncio as _asyncio
+        import subprocess as _sp
+        from pathlib import Path as _P
+
+        repo = _P.home() / "insight360" / "war-room"
+        log = self.query_one("#chat", RichLog)
+
+        # Helper pra rodar git sem bloquear o loop
+        async def _git(*args, timeout=30):
+            proc = await _asyncio.create_subprocess_exec(
+                "git", *args, cwd=str(repo),
+                stdout=_asyncio.subprocess.PIPE,
+                stderr=_asyncio.subprocess.PIPE,
+            )
+            try:
+                out, err = await _asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except _asyncio.TimeoutError:
+                proc.kill()
+                return (1, "", f"timeout {timeout}s")
+            return (proc.returncode, out.decode("utf-8", "replace"),
+                    err.decode("utf-8", "replace"))
+
+        # --- /sync check: só mostra status ---
+        if arg == "check":
+            self._write_system("🔍 verificando estado do repo...")
+            rc, branch, _ = await _git("rev-parse", "--abbrev-ref", "HEAD")
+            rc2, head, _ = await _git("rev-parse", "--short", "HEAD")
+            rc3, head_msg, _ = await _git("log", "-1", "--format=%s")
+            log.write(f"  [dim]branch:[/] {branch.strip()}")
+            log.write(f"  [dim]HEAD:[/]   {head.strip()} — {head_msg.strip()}")
+            # fetch sem merge pra comparar
+            rc4, _, fetch_err = await _git("fetch", "--quiet", "origin")
+            if rc4 != 0:
+                log.write(f"  [yellow]⚠ fetch falhou:[/] {fetch_err[:120]}")
+                return
+            rc5, behind, _ = await _git("rev-list", "--count", "HEAD..@{upstream}")
+            rc6, ahead, _ = await _git("rev-list", "--count", "@{upstream}..HEAD")
+            behind, ahead = behind.strip(), ahead.strip()
+            if behind == "0" and ahead == "0":
+                log.write("  [green]✓ sincronizado com origin[/]")
+            elif behind != "0":
+                log.write(f"  [yellow]⇩ {behind} commit(s) atrás[/] — use /sync pra puxar")
+                rc7, log_remote, _ = await _git("log", "--oneline",
+                                                  f"-{min(int(behind), 5)}", "HEAD..@{upstream}")
+                for line in log_remote.strip().splitlines():
+                    log.write(f"    [dim]{line}[/]")
+            if ahead != "0":
+                log.write(f"  [cyan]⇧ {ahead} commit(s) local não pushed[/]")
+            return
+
+        # --- /sync (default): pull + reload ---
+        self._write_system("🔄 sincronizando com origin/main...")
+        rc1, _, _ = await _git("rev-parse", "--short", "HEAD")
+        old_head = rc1 and "?" or _
+
+        # Capturar HEAD antes
+        _, old_head, _ = await _git("rev-parse", "--short", "HEAD")
+        old_head = old_head.strip()
+
+        # Status: nenhum uncommitted change que atrapalhe pull?
+        rc, dirty, _ = await _git("status", "--porcelain")
+        if dirty.strip():
+            log.write("  [yellow]⚠ working tree tem mudanças locais:[/]")
+            for line in dirty.strip().splitlines()[:5]:
+                log.write(f"    [dim]{line}[/]")
+            log.write("  [dim]→ /sync vai usar --ff-only, abortará se houver conflito[/]")
+
+        # Pull
+        rc, out, err = await _git("pull", "--ff-only", "origin", "main", timeout=60)
+        if rc != 0:
+            self._write_system(f"⚠ git pull falhou (exit {rc}):")
+            for line in (err or out).strip().splitlines()[:6]:
+                log.write(f"    [red]{line}[/]")
+            return
+
+        _, new_head, _ = await _git("rev-parse", "--short", "HEAD")
+        new_head = new_head.strip()
+
+        if old_head == new_head:
+            self._write_system(f"✓ já estava em {old_head} — nada pra recarregar")
+            return
+
+        # Listar arquivos mudados entre old_head e new_head
+        _, diff_out, _ = await _git("diff", "--name-only", old_head, new_head)
+        changed_files = [f.strip() for f in diff_out.strip().splitlines() if f.strip()]
+        log.write(f"  [green]✓ {old_head} → {new_head}[/]  [dim]({len(changed_files)} arquivo(s))[/]")
+        for f in changed_files[:10]:
+            log.write(f"    [dim]· {f}[/]")
+        if len(changed_files) > 10:
+            log.write(f"    [dim]... +{len(changed_files)-10} mais[/]")
+
+        # Decidir o que dá pra recarregar
+        py_files = [f for f in changed_files if f.startswith("war_room/") and f.endswith(".py")]
+        app_changed = "war_room/app.py" in py_files
+        # Módulos seguros pra reload (não pode reload app.py em runtime)
+        reloadable = [f for f in py_files if f != "war_room/app.py"]
+
+        if not py_files:
+            self._write_system("✓ nenhum .py modificado — nada pra recarregar")
+            return
+
+        # Avisar sobre jobs running antes do reload
+        running_jobs = [jid for jid, j in self.jobs.items() if j["status"] == "running"]
+        if running_jobs:
+            log.write(f"  [yellow]⚠ {len(running_jobs)} job(s) running serão preservados, "
+                      f"mas usarão CÓDIGO ANTIGO até terminarem[/]")
+
+        # Hot reload
+        if reloadable:
+            log.write(f"  [cyan]🔁 recarregando {len(reloadable)} módulo(s)...[/]")
+            import importlib
+            import sys as _sys
+            # Ordem importa: módulos sem deps primeiro
+            reload_order = [
+                "war_room.qdrant",
+                "war_room.transcripts",
+                "war_room.config",
+                "war_room.personas",
+                "war_room.adapters",
+                "war_room.orchestrator",
+            ]
+            reloaded = []
+            failed = []
+            for mod_name in reload_order:
+                mod_file = mod_name.replace(".", "/") + ".py"
+                if mod_file not in py_files:
+                    continue
+                if mod_name not in _sys.modules:
+                    continue
+                try:
+                    importlib.reload(_sys.modules[mod_name])
+                    reloaded.append(mod_name)
+                except Exception as e:
+                    failed.append((mod_name, str(e)[:120]))
+            for m in reloaded:
+                log.write(f"    [green]✓ {m}[/]")
+            for m, err in failed:
+                log.write(f"    [red]✗ {m}: {err}[/]")
+
+            # Reconstruir orchestrator preservando state
+            if "war_room.personas" in reloaded or "war_room.orchestrator" in reloaded:
+                try:
+                    from war_room.personas import build_personas
+                    from war_room.orchestrator import Orchestrator
+                    import os as _os
+
+                    # Preservar state
+                    old_history = self.orch.history
+                    old_active_skill = self.active_skill
+
+                    new_personas = build_personas(self.cfg.openrouter_model)
+                    for p in new_personas:
+                        in_config = p.key in self.cfg.enabled_agents
+                        if p.key == "grok-imagine":
+                            p.enabled = in_config and bool(_os.environ.get("XAI_API_KEY"))
+                        else:
+                            p.enabled = in_config
+
+                    self.orch = Orchestrator(
+                        new_personas,
+                        semaphore=self.cfg.semaphore,
+                        auto_save_qdrant=self.cfg.auto_qdrant_save,
+                    )
+                    # Restaurar history
+                    self.orch.history.extend(old_history)
+                    # Skill ativa permanece (já está em self.active_skill)
+                    log.write(f"  [green]✓ Orchestrator reconstruído ({len(self.orch.personas)} personas, history preservada)[/]")
+                except Exception as e:
+                    log.write(f"  [red]✗ falha ao reconstruir Orchestrator: {type(e).__name__}: {e}[/]")
+                    log.write(f"  [yellow]→ módulos recarregados mas Orchestrator pode estar inconsistente.[/]")
+                    log.write(f"  [yellow]   recomendo restart manual (Ctrl+C + ./run.sh).[/]")
+
+        # Aviso final sobre app.py
+        if app_changed:
+            self._write_system(
+                "⚠ war_room/app.py mudou — não dá pra recarregar em runtime. "
+                "Saia com /quit e rode ./run.sh pra aplicar as mudanças do app."
+            )
+        else:
+            self._write_system(f"✓ sync completo: {old_head} → {new_head}")
 
     def _load_last_transcript(self) -> None:
         """Carrega último transcript salvo e injeta no orch.history (read-only context)."""
