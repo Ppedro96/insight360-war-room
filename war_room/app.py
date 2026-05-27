@@ -46,6 +46,31 @@ SLASH_HELP = """\
 """
 
 
+class MultilinePasteInput(Input):
+    """Input que aceita paste com quebras de linha.
+
+    O Input padrão do Textual chama `event.text.splitlines()[0]` no paste,
+    descartando tudo depois do primeiro \n. Isso quebra copy-paste de
+    qualquer texto multi-linha (planos, código, briefs).
+
+    Esta subclasse junta todas as linhas com espaço, preservando o conteúdo.
+    """
+
+    def _on_paste(self, event):
+        if event.text:
+            # Junta linhas, normaliza whitespace mas preserva conteúdo
+            text = " ".join(
+                line.strip() for line in event.text.splitlines()
+                if line.strip()
+            )
+            selection = self.selection
+            if selection.is_empty:
+                self.insert_text_at_cursor(text)
+            else:
+                self.replace(text, *selection)
+        event.stop()
+
+
 class WarRoomApp(App):
     CSS = """
     Screen { layout: vertical; }
@@ -87,7 +112,7 @@ class WarRoomApp(App):
         yield Header(show_clock=True)
         yield RichLog(id="chat", wrap=True, markup=True, highlight=False)
         yield Static(self._status_text(), id="status")
-        yield Input(placeholder="Digite mensagem (@all, @claude, /help, /quit)…")
+        yield MultilinePasteInput(placeholder="Digite mensagem (@all, @claude, /help, /quit) — paste multi-linha vira espaços…")
         yield Footer()
 
     def on_mount(self) -> None:
