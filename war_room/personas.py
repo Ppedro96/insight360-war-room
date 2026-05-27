@@ -1,5 +1,6 @@
 """Personas dos 6 agentes do War Room."""
 from dataclasses import dataclass, field
+import os
 from typing import Optional
 
 
@@ -20,6 +21,7 @@ class Persona:
     stream_tools: bool = False  # Se True, usa --output-format=stream-json (só Claude por enquanto)
     cmd_streaming: Optional[list[str]] = None  # cmd alternativo pra modo streaming
     cmd_mcp_exec: Optional[list[str]] = None  # cmd com auto-approve pra /exec-mcp (executa tool calls)
+    cmd_mcp_exec_streaming: Optional[list[str]] = None  # cmd streaming + auto-approve (Claude only)
 
 
 def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
@@ -34,7 +36,11 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 cmd_streaming=["claude", "-p", "--output-format", "stream-json", "--verbose"],
                 # /exec-mcp: Claude usa --permission-mode=acceptEdits pra autorizar MCP tool calls
                 cmd_mcp_exec=["claude", "-p", "--output-format", "text",
-                              "--permission-mode", "acceptEdits"]),
+                              "--permission-mode", "acceptEdits"],
+                # /exec-mcp + streaming: tool calls visíveis ao vivo
+                cmd_mcp_exec_streaming=["claude", "-p",
+                                         "--output-format", "stream-json", "--verbose",
+                                         "--permission-mode", "acceptEdits"]),
         # Codex: --sandbox read-only impede write/exploration
         Persona("codex", "Codex", "Senior Dev",
                 "#10a37f", "💻",
@@ -76,6 +82,15 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 weight=1,
                 adapter="openrouter",
                 openrouter_model=or_model),
+        # Grok-Imagine: HTTP API xAI grok-2-image (gera PNG)
+        # enabled=False se XAI_API_KEY não estiver no env
+        Persona("grok-imagine", "GrokImage", "Image Generator (xAI)",
+                "#ff1493", "🎨",
+                [],
+                weight=1,
+                adapter="xai_image",
+                openrouter_model="grok-2-image-1212",
+                enabled=bool(os.environ.get("XAI_API_KEY"))),
     ]
 
 
@@ -295,4 +310,5 @@ PERSONA_TRAITS = {
     "antigravity": "Tarefas async longas em background. Multi-agent harness do Google.",
     "grok": "Red team / devil's advocate. Questiona, encontra bugs, viés diferente.",
     "opencode": "Grunt work barato via OpenRouter. Boilerplate, rename, refactor mecânico.",
+    "grok-imagine": "Gera imagens via xAI grok-2-image. Aceita prompt visual e retorna PNG salvo em ~/insight360/war-room/output/.",
 }

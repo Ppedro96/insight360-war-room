@@ -158,6 +158,75 @@ async def invoke_openrouter(
     return ("", time.monotonic() - start, last_err or "todos modelos falharam")
 
 
+async def invoke_xai_image(
+    persona: Persona,
+    prompt: str,
+) -> tuple[str, float, Optional[str]]:
+    """Gera imagem via API xAI grok-2-image. Salva PNG em ~/insight360/war-room/output/.
+    Retorna path do arquivo gerado como 'texto' da resposta.
+    
+    O prompt passado é o user message — extrai-se a parte relevante (depois de "Mensagem do Pedro:").
+    """
+    api_key = os.environ.get("XAI_API_KEY")
+    if not api_key:
+        return ("", 0.0,
+                "XAI_API_KEY não definida — adicione no ~/insight360/war-room/.env. "
+                "Obter em https://console.x.ai/")
+
+    # Extrair só a query relevante (último bloco "Mensagem do Pedro: ..." se houver)
+    import re as _re
+    m = _re.search(r"Mensagem do \w+:\s*(.+?)(?:\n\nSua resposta|$)", prompt, _re.DOTALL)
+    image_prompt = (m.group(1).strip() if m else prompt)[:1024]
+
+    output_dir = Path.home() / "insight360" / "war-room" / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+    fname = f"grok-image-{ts}.png"
+    fpath = output_dir / fname
+
+    start = time.monotonic()
+    model = persona.openrouter_model or "grok-2-image-1212"
+    try:
+        async with httpx.AsyncClient(timeout=persona.timeout) as c:
+            r = await c.post(
+                "https://api.x.ai/v1/images/generations",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "prompt": image_prompt,
+                    "n": 1,
+                    "response_format": "b64_json",
+                },
+            )
+            if r.status_code != 200:
+                return ("", time.monotonic() - start,
+                        f"HTTP {r.status_code}: {r.text[:200]}")
+            d = r.json()
+            if "error" in d:
+                return ("", time.monotonic() - start,
+                        f"xAI error: {d['error'].get('message','?')[:200]}")
+
+            b64 = d["data"][0].get("b64_json")
+            if not b64:
+                return ("", time.monotonic() - start,
+                        f"sem b64_json no response: {str(d)[:200]}")
+            import base64
+            fpath.write_bytes(base64.b64decode(b64))
+
+            revised = d["data"][0].get("revised_prompt", image_prompt[:120])
+            response_text = (
+                f"🖼️ imagem gerada: `{fpath}`\n"
+                f"prompt usado: {revised}\n"
+                f"abra com: `xdg-open {fpath}` ou veja em ~/insight360/war-room/output/"
+            )
+            return (response_text, time.monotonic() - start, None)
+    except Exception as e:
+        return ("", time.monotonic() - start, f"{type(e).__name__}: {e}")
+
+
 async def invoke_subprocess(
     persona: Persona,
     prompt: str,
@@ -218,15 +287,20 @@ async def invoke_subprocess_streaming(
       - ("tool_result", {"summary": "..."})  — resultado de tool
       - ("text", {"chunk": "..."})  — chunk de resposta final
     Retorna (texto_final, duracao, erro).
+    
+    Quando cmd_override é passado, ele substitui persona.cmd_streaming
+    (caso típico: /exec-mcp + Claude → cmd_mcp_exec_streaming com auto-approve).
     """
-    if cmd_override:
-        # /exec-mcp: cmd_override força modo não-streaming pra preservar exit codes
-        return await invoke_subprocess(persona, prompt, cwd=cwd, cmd_override=cmd_override)
     env = os.environ.copy()
     if persona.extra_env:
         env.update(persona.extra_env)
-    # Usa cmd_streaming se disponível (output-format=stream-json), senão cmd normal
-    base_cmd = persona.cmd_streaming if persona.cmd_streaming else persona.cmd
+    # Prioridade: cmd_override > cmd_streaming > cmd
+    if cmd_override:
+        base_cmd = cmd_override
+    elif persona.cmd_streaming:
+        base_cmd = persona.cmd_streaming
+    else:
+        base_cmd = persona.cmd
     cmd = list(base_cmd) + [prompt]
     start = time.monotonic()
     full_text = ""
@@ -319,12 +393,37 @@ async def invoke_agent(
     on_event: Optional[Callable[[str, dict], Awaitable[None]]] = None,
     mcp_exec: bool = False,
 ) -> tuple[str, float, Optional[str]]:
-    """mcp_exec=True faz usar persona.cmd_mcp_exec (auto-approve tool calls)."""
+    """mcp_exec=True usa persona.cmd_mcp_exec(_streaming) pra auto-approve tool calls.
+
+    Matriz de decisão:
+    - mcp_exec=True + stream_tools + on_event + cmd_mcp_exec_streaming  → streaming + auto-approve (Claude)
+    - mcp_exec=True + cmd_mcp_exec                                       → não-streaming + auto-approve
+    - mcp_exec=False + stream_tools + on_event                           → streaming normal
+    - default                                                            → não-streaming normal
+    """
     if persona.adapter == "openrouter":
-        # OpenRouter não tem MCP — em /exec-mcp ele responde "sem MCPs"
         return await invoke_openrouter(persona, prompt)
-    cmd_override = persona.cmd_mcp_exec if (mcp_exec and persona.cmd_mcp_exec) else None
-    # Streaming só quando: persona suporta E callback foi passado E não tem cmd_override
-    if persona.stream_tools and on_event is not None and cmd_override is None:
+    if persona.adapter == "xai_image":
+        return await invoke_xai_image(persona, prompt)
+
+    # MCP exec mode com streaming (Claude vê tool calls ao vivo)
+    if (mcp_exec and persona.cmd_mcp_exec_streaming
+            and persona.stream_tools and on_event is not None):
+        return await invoke_subprocess_streaming(
+            persona, prompt, on_event, cwd=cwd,
+            cmd_override=persona.cmd_mcp_exec_streaming,
+        )
+
+    # MCP exec mode sem streaming (Codex/Gemini)
+    if mcp_exec and persona.cmd_mcp_exec:
+        return await invoke_subprocess(
+            persona, prompt, cwd=cwd,
+            cmd_override=persona.cmd_mcp_exec,
+        )
+
+    # Streaming normal (sem MCP exec)
+    if persona.stream_tools and on_event is not None:
         return await invoke_subprocess_streaming(persona, prompt, on_event, cwd=cwd)
-    return await invoke_subprocess(persona, prompt, cwd=cwd, cmd_override=cmd_override)
+
+    # Default: subprocess simples
+    return await invoke_subprocess(persona, prompt, cwd=cwd)
