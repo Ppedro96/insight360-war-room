@@ -1,0 +1,741 @@
+"""War Room — Textual TUI."""
+import time
+from datetime import datetime
+from textual.app import App, ComposeResult
+from textual.containers import Vertical, Horizontal
+from textual.widgets import Header, Footer, Input, RichLog, Static
+from textual.binding import Binding
+from rich.text import Text
+
+from war_room.config import Config, ensure_dirs
+from war_room.personas import build_personas
+from war_room.orchestrator import Orchestrator, ChatMessage, parse_handoffs
+from war_room.transcripts import Transcript
+from war_room.qdrant import fetch_context
+
+
+SLASH_HELP = """\
+[b]Comandos:[/b]
+  [cyan]@nome msg[/cyan]            → fala com agente (claude, codex, gemini, antigravity, grok, opencode)
+  [cyan]@all msg[/cyan]             → todos respondem em paralelo
+  [cyan]/vote <proposta>[/cyan]     → votação SIM/NÃO com todos
+  [cyan]/debate <topico>[/cyan]     → 2 rodadas de debate + síntese final do Claude
+  [cyan]/debate3 <topico>[/cyan]    → 3 rodadas (mais profundo)
+  [cyan]/plan <objetivo>[/cyan]     → Claude monta plano YAML multi-step (preview)
+  [cyan]/exec[/cyan]                → executa último plano em background
+  [cyan]/jobs[/cyan]                → lista jobs em background
+  [cyan]/cancel <job_id>[/cyan]     → cancela job em execução
+  [cyan]/whisper @agente msg[/cyan] → conversa privada (não vira contexto pros outros)
+  [cyan]/runoff[/cyan]              → desempata último voto chamando só os do empate
+  [cyan]/continue[/cyan]            → retoma último transcript como contexto
+  [cyan]/mode mention[/cyan]        → muda modo
+  [cyan]/mode freeforall[/cyan]
+  [cyan]/agents[/cyan]              → lista agentes ativos
+  [cyan]/enable nome[/cyan]
+  [cyan]/disable nome[/cyan]
+  [cyan]/clear[/cyan]               → limpa tela (histórico mantido)
+  [cyan]/save[/cyan]                → força save de transcript
+  [cyan]/help[/cyan]
+  [cyan]/quit[/cyan]
+"""
+
+
+class WarRoomApp(App):
+    CSS = """
+    Screen { layout: vertical; }
+    #chat { height: 1fr; border: round #5b9bd5; padding: 1 2; }
+    #status { height: 1; background: $boost; color: $text; padding: 0 1; }
+    Input { dock: bottom; }
+    """
+    BINDINGS = [
+        Binding("ctrl+c", "quit", "Sair", priority=True),
+        Binding("ctrl+l", "clear", "Limpar"),
+    ]
+
+    def __init__(self, cfg: Config):
+        super().__init__()
+        self.cfg = cfg
+        personas = build_personas(cfg.openrouter_model)
+        # aplica enabled da config
+        for p in personas:
+            p.enabled = p.key in cfg.enabled_agents
+        self.orch = Orchestrator(personas, semaphore=cfg.semaphore, auto_save_qdrant=cfg.auto_qdrant_save)
+        self.transcript = Transcript(self.orch.personas)
+        self.pending: set[str] = set()
+        # spinner: timestamp inicial por agente pending pra mostrar elapsed
+        self.pending_started_at: dict[str, float] = {}
+        # Jobs background: id → {name, started_at, status, worker}
+        self.jobs: dict[str, dict] = {}
+        self._job_counter = 0
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        yield RichLog(id="chat", wrap=True, markup=True, highlight=False)
+        yield Static(self._status_text(), id="status")
+        yield Input(placeholder="Digite mensagem (@all, @claude, /help, /quit)…")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.title = "Insight 360 — War Room"
+        self.sub_title = f"modo: {self.cfg.mode}  ·  {len(self.orch.enabled())} agentes"
+        log = self.query_one("#chat", RichLog)
+        active = ", ".join(
+            f"[{p.color}]{p.emoji} {p.name}[/]"
+            for p in self.orch.enabled()
+        )
+        log.write(f"[b]War Room iniciado.[/b]  Agentes: {active}")
+        log.write(SLASH_HELP)
+        log.write(f"[dim]Transcript: {self.transcript.path}[/]")
+        self.query_one(Input).focus()
+        # Timer pra spinner ao vivo (refresh elapsed time a cada 0.5s)
+        self.set_interval(0.5, self._refresh_status)
+
+
+    # ===== utils =====
+
+    _SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def _spinner_char(self) -> str:
+        idx = int(time.time() * 10) % len(self._SPINNER_FRAMES)
+        return self._SPINNER_FRAMES[idx]
+
+    def _status_text(self) -> str:
+        n_msgs = len(self.orch.history)
+        if not self.pending:
+            return (f" [dim]modo:[/]{self.cfg.mode}  "
+                    f"[dim]msgs:[/]{n_msgs}  "
+                    f"[green]idle[/]")
+        # Mostra elapsed por agente pending com cor
+        now = time.time()
+        spinner = self._spinner_char()
+        parts = []
+        for key in sorted(self.pending):
+            started = self.pending_started_at.get(key, now)
+            elapsed = now - started
+            # cor escala: <10s amarelo, <30s laranja, >=30s vermelho
+            if elapsed < 10:
+                color = "yellow"
+            elif elapsed < 30:
+                color = "#ff8c00"
+            else:
+                color = "red"
+            p = self.orch.personas.get(key)
+            label = f"{p.emoji} {p.name}" if p else key
+            parts.append(f"[{color}]{label} {elapsed:.0f}s[/]")
+        return (f" [dim]modo:[/]{self.cfg.mode}  "
+                f"[dim]msgs:[/]{n_msgs}  "
+                f"{spinner} pensando: " + " │ ".join(parts))
+
+    def _refresh_status(self) -> None:
+        self.query_one("#status", Static).update(self._status_text())
+
+    def _mark_pending(self, key: str) -> None:
+        self.pending.add(key)
+        self.pending_started_at[key] = time.time()
+        self._refresh_status()
+
+    def _mark_done(self, key: str) -> None:
+        self.pending.discard(key)
+        self.pending_started_at.pop(key, None)
+        self._refresh_status()
+
+    def _make_event_handler(self, agent_key: str):
+        """Cria event handler async pra um agente específico — mostra tool_use/result inline."""
+        async def handler(event_type: str, data: dict):
+            log = self.query_one("#chat", RichLog)
+            p = self.orch.personas.get(agent_key)
+            if not p:
+                return
+            if event_type == "tool_use":
+                tool_name = data.get("name", "?")
+                tool_input = data.get("input", {})
+                # Resume input pra 1 linha
+                if isinstance(tool_input, dict):
+                    pairs = []
+                    for k, v in list(tool_input.items())[:3]:
+                        vs = str(v).replace("\n", " ")[:60]
+                        pairs.append(f"{k}={vs}")
+                    args_str = " ".join(pairs)
+                else:
+                    args_str = str(tool_input)[:120]
+                log.write(
+                    f"   [dim {p.color}]↳ {p.emoji} {p.name}[/] "
+                    f"[dim italic]→ {tool_name}([/]"
+                    f"[dim]{args_str}[/]"
+                    f"[dim italic])[/]"
+                )
+            elif event_type == "tool_result":
+                summary = data.get("summary", "")
+                if summary:
+                    log.write(f"   [dim]   ← {summary}[/]")
+        return handler
+
+    async def _process_handoffs(self, reply: ChatMessage, original_message: str,
+                                 qdrant_ctx: str, depth: int = 0) -> None:
+        """Detecta @hand-off no texto da reply e dispara chamadas pros agentes alvo.
+        depth: profundidade atual (max 2 pra evitar loop infinito)."""
+        if depth >= 2:
+            return
+        personas_list = list(self.orch.personas.values())
+        handoffs = parse_handoffs(reply.text or "", personas_list)
+        for target_key, reason in handoffs:
+            # Não fazer handoff pra si mesmo
+            if target_key == reply.sender:
+                continue
+            from_name = self.orch.personas[reply.sender].name
+            to_p = self.orch.personas[target_key]
+            self._write_system(
+                f"🔁 handoff: {self.orch.personas[reply.sender].emoji} {from_name} → "
+                f"{to_p.emoji} {to_p.name}  [dim]({reason})[/dim]"
+            )
+            self._mark_pending(target_key)
+            handoff_reply = await self.orch.call_handoff(
+                target_key, original_message, reply.sender, reason, qdrant_ctx,
+            )
+            self.orch.post(handoff_reply)
+            self._write_msg(handoff_reply)
+            self._mark_done(target_key)
+            # Recursão pra cascata (depth+1)
+            await self._process_handoffs(
+                handoff_reply, original_message, qdrant_ctx, depth + 1,
+            )
+
+    def _write_msg(self, msg: ChatMessage) -> None:
+        log = self.query_one("#chat", RichLog)
+        ts = msg.ts.strftime("%H:%M:%S")
+        if msg.sender == "Pedro":
+            log.write(f"\n[bold cyan][{ts}]  👤 Pedro[/]")
+            log.write(f"  {msg.text}")
+        elif msg.sender == "system":
+            log.write(f"\n[bold yellow]» {msg.text}[/]")
+        else:
+            p = self.orch.personas[msg.sender]
+            meta = f" [dim]{msg.duration:.1f}s[/]" if msg.duration else ""
+            err = f" [red]ERR: {msg.error}[/]" if msg.error else ""
+            kind_tag = ""
+            if msg.kind == "vote":
+                kind_tag = " [magenta][VOTO][/]"
+            elif msg.kind == "debate":
+                kind_tag = " [yellow][DEBATE][/]"
+            elif msg.kind == "synthesis":
+                kind_tag = " [green bold][SÍNTESE][/]"
+            log.write(f"\n[bold {p.color}][{ts}]  {p.emoji} {p.name}[/] "
+                      f"[dim italic]{p.role}[/]{kind_tag}{meta}{err}")
+            for line in (msg.text or "(vazio)").splitlines():
+                log.write(f"  [{p.color}]│[/] {line}")
+        self.transcript.append(msg)
+
+    def _write_system(self, text: str) -> None:
+        log = self.query_one("#chat", RichLog)
+        log.write(f"[dim italic]» {text}[/]")
+
+    # ===== eventos =====
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        event.input.value = ""
+        if not text:
+            return
+
+        if text.startswith("/"):
+            await self._handle_slash(text)
+            return
+
+        # Mensagem normal
+        msg = ChatMessage(sender="Pedro", text=text)
+        self.orch.post(msg)
+        self._write_msg(msg)
+
+        # Detecta @mentions explícitas
+        from war_room.orchestrator import parse_mentions
+        explicit = parse_mentions(text, list(self.orch.personas.values()))
+
+        if explicit:
+            # @mention sempre vence: fan-out direto pros mencionados
+            for k in explicit:
+                self._mark_pending(k)
+            self._refresh_status()
+            self.run_worker(
+                self._run_fanout(explicit, "Pedro", text),
+                exclusive=False, thread=False,
+            )
+        elif self.cfg.mode == "freeforall":
+            # Free-for-all real: cada agente decide se responde
+            for p in self.orch.enabled():
+                self._mark_pending(p.key)
+            self._refresh_status()
+            self.run_worker(
+                self._run_freeforall("Pedro", text),
+                exclusive=False, thread=False,
+            )
+        elif self.cfg.auto_routing:
+            # Auto-routing: Claude decide silenciosamente quem responde
+            self.run_worker(
+                self._run_autoroute("Pedro", text),
+                exclusive=False, thread=False,
+            )
+        else:
+            self._write_system(
+                "ninguém foi mencionado. Use @nome, @all, /mode freeforall ou ative auto_routing."
+            )
+
+    async def _run_fanout(self, targets, sender, text):
+        # 1. Busca Qdrant em paralelo (não bloqueia)
+        qdrant_ctx = ""
+        if self.cfg.auto_qdrant_search:
+            self._write_system(f"🔍 buscando memória Qdrant pra {len(targets)} agente(s)...")
+            qdrant_ctx = await fetch_context(text, top_k=5, score_threshold=0.30)
+            n = qdrant_ctx.count("• (") if qdrant_ctx else 0
+            if n:
+                self._write_system(f"✓ {n} memórias encontradas — injetando no contexto dos agentes")
+            else:
+                self._write_system("✓ sem memórias relevantes (agentes respondem só com chat)")
+
+        # 2. Fan-out com contexto
+        async for reply in self.orch.fan_out(targets, sender, text, qdrant_ctx, on_event_factory=self._make_event_handler):
+            self.orch.post(reply)
+            self._write_msg(reply)
+            self._mark_done(reply.sender)
+            await self._process_handoffs(reply, text, qdrant_ctx)
+            self._refresh_status()
+            # Handoffs encadeados (se o agente passou pra outro)
+            await self._process_handoffs(reply, text, qdrant_ctx)
+
+    async def _run_freeforall(self, sender, text):
+        # 1. Busca Qdrant
+        qdrant_ctx = ""
+        if self.cfg.auto_qdrant_search:
+            self._write_system("🔍 buscando memória Qdrant...")
+            qdrant_ctx = await fetch_context(text, top_k=5, score_threshold=0.30)
+            n = qdrant_ctx.count("• (") if qdrant_ctx else 0
+            self._write_system(
+                f"✓ {n} memórias encontradas" if n else "✓ sem memórias relevantes"
+            )
+
+        # 2. Free-for-all: cada agente decide
+        self._write_system("💬 modo livre — cada agente decide se contribui (silêncio é OK)")
+        async for reply in self.orch.dispatch_freeforall(sender, text, qdrant_ctx):
+            # Em freeforall, msgs system (skip indicators) também aparecem
+            self.orch.post(reply) if reply.kind != "system" else None
+            self._write_msg(reply)
+            self._mark_done(reply.sender)
+            self._refresh_status()
+            # Handoffs em freeforall também (só pra replies reais, não /skip)
+            if reply.kind == "chat":
+                await self._process_handoffs(reply, text, qdrant_ctx)
+        # Clear pending de quem deu skip
+        self.pending.clear()
+        self.pending_started_at.clear()
+        self._refresh_status()
+
+    async def _run_autoroute(self, sender, text):
+        """Claude roteia silenciosamente, depois fan-out pros agentes escolhidos."""
+        # 1. Qdrant pra contexto do router (e dos agentes alvo)
+        qdrant_ctx = ""
+        if self.cfg.auto_qdrant_search:
+            self._write_system("🔍 buscando memória Qdrant pra roteamento...")
+            qdrant_ctx = await fetch_context(text, top_k=5, score_threshold=0.30)
+            n = qdrant_ctx.count("• (") if qdrant_ctx else 0
+            self._write_system(
+                f"✓ {n} memórias encontradas" if n else "✓ sem memórias relevantes"
+            )
+
+        # 2. Claude roteia
+        self._write_system("🧭 roteando com Claude (Tech Lead)...")
+        targets, reason = await self.orch.route_message(text, qdrant_ctx)
+        if not targets:
+            self._write_system(f"⚠ sem rota válida: {reason}")
+            return
+
+        agents_str = ", ".join(
+            f"{self.orch.personas[k].emoji} {self.orch.personas[k].name}"
+            for k in targets
+        )
+        self._write_system(f"→ rota: {agents_str}  [dim]({reason})[/dim]")
+
+        # 3. Marca pending e fan-out
+        for k in targets:
+            self._mark_pending(k)
+        self._refresh_status()
+        async for reply in self.orch.fan_out(targets, sender, text, qdrant_ctx, on_event_factory=self._make_event_handler):
+            self.orch.post(reply)
+            self._write_msg(reply)
+            self._mark_done(reply.sender)
+            await self._process_handoffs(reply, text, qdrant_ctx)
+
+    async def _handle_slash(self, text: str) -> None:
+        parts = text.strip().split(maxsplit=1)
+        cmd = parts[0].lstrip("/").lower()
+        arg = parts[1] if len(parts) > 1 else ""
+
+        if cmd in ("quit", "exit", "q"):
+            self.exit()
+        elif cmd == "clear":
+            self.query_one("#chat", RichLog).clear()
+            self._write_system("tela limpa (histórico mantido na memória)")
+        elif cmd == "help":
+            self.query_one("#chat", RichLog).write(SLASH_HELP)
+        elif cmd == "agents":
+            lines = []
+            for p in self.orch.personas.values():
+                status = "[green]on[/]" if p.enabled else "[red]off[/]"
+                lines.append(f"  {p.emoji} [{p.color}]{p.name}[/] "
+                             f"({p.key}) — {p.role}  {status}")
+            self.query_one("#chat", RichLog).write("\n".join(lines))
+        elif cmd == "enable" and arg in self.orch.personas:
+            self.orch.personas[arg].enabled = True
+            self.cfg.enabled_agents = [k for k, p in self.orch.personas.items()
+                                       if p.enabled]
+            self.cfg.save()
+            self._write_system(f"{arg} ativado.")
+            self.sub_title = f"modo: {self.cfg.mode}  ·  " \
+                             f"{len(self.orch.enabled())} agentes"
+        elif cmd == "disable" and arg in self.orch.personas:
+            self.orch.personas[arg].enabled = False
+            self.cfg.enabled_agents = [k for k, p in self.orch.personas.items()
+                                       if p.enabled]
+            self.cfg.save()
+            self._write_system(f"{arg} desativado.")
+            self.sub_title = f"modo: {self.cfg.mode}  ·  " \
+                             f"{len(self.orch.enabled())} agentes"
+        elif cmd == "mode" and arg in ("mention", "freeforall"):
+            self.cfg.mode = arg
+            self.cfg.save()
+            self.sub_title = f"modo: {self.cfg.mode}  ·  " \
+                             f"{len(self.orch.enabled())} agentes"
+            self._refresh_status()
+            self._write_system(f"modo agora: {arg}")
+        elif cmd == "save":
+            self._write_system(f"transcript em: {self.transcript.path}")
+        elif cmd == "vote":
+            if not arg:
+                self._write_system("uso: /vote <proposta>")
+                return
+            self._write_system(f"🗳️  VOTAÇÃO iniciada: \"{arg}\"")
+            targets = [p.key for p in self.orch.enabled()]
+            for k in targets:
+                self._mark_pending(k)
+            self._refresh_status()
+            self.run_worker(self._run_vote(arg),
+                            exclusive=False, thread=False)
+        elif cmd in ("debate", "debate2"):
+            if not arg:
+                self._write_system("uso: /debate <tópico>")
+                return
+            self._write_system(f"⚔️  DEBATE iniciado (2 rodadas): \"{arg}\"")
+            for k in [p.key for p in self.orch.enabled()]:
+                self._mark_pending(k)
+            self._refresh_status()
+            self.run_worker(self._run_debate(arg, 2),
+                            exclusive=False, thread=False)
+        elif cmd == "debate3":
+            if not arg:
+                self._write_system("uso: /debate3 <tópico>")
+                return
+            self._write_system(f"⚔️  DEBATE profundo (3 rodadas): \"{arg}\"")
+            for k in [p.key for p in self.orch.enabled()]:
+                self._mark_pending(k)
+            self._refresh_status()
+            self.run_worker(self._run_debate(arg, 3),
+                            exclusive=False, thread=False)
+        elif cmd == "plan":
+            if not arg:
+                self._write_system("uso: /plan <objetivo>")
+                return
+            self._write_system(f"📋 montando plano para: \"{arg}\"")
+            self._mark_pending("claude")
+            self.run_worker(self._run_plan(arg),
+                            exclusive=False, thread=False)
+        elif cmd == "exec":
+            if not getattr(self, "_last_plan", None):
+                self._write_system("não há plano salvo. Use /plan <objetivo> primeiro.")
+                return
+            job_id = self._start_job("exec-plan")
+            self._write_system(f"▶ executando plano em background ({job_id}) — use /jobs pra ver status")
+            self.run_worker(self._run_exec_tracked(job_id),
+                            exclusive=False, thread=False)
+        elif cmd == "jobs":
+            self._list_jobs()
+        elif cmd == "cancel":
+            if not arg:
+                self._write_system("uso: /cancel <job_id>")
+                return
+            self._cancel_job(arg.strip())
+        elif cmd == "whisper":
+            # /whisper @agente mensagem  — chamada privada, não posta no chat history
+            if not arg:
+                self._write_system("uso: /whisper @agente <mensagem>")
+                return
+            from war_room.orchestrator import parse_mentions
+            targets = parse_mentions(arg, list(self.orch.personas.values()))
+            if not targets:
+                self._write_system("nenhum agente válido em @ — uso /whisper @claude pergunta privada")
+                return
+            # Remove @mentions do texto
+            import re as _re
+            clean_msg = _re.sub(r"@\w+", "", arg).strip()
+            self._write_system(f"🤫 whisper privado para {', '.join(targets)}")
+            self.run_worker(self._run_whisper(targets, clean_msg),
+                            exclusive=False, thread=False)
+        elif cmd == "runoff":
+            if not getattr(self, "_last_vote_tied", None):
+                self._write_system("nenhum voto em empate na sessão atual. Use /vote primeiro.")
+                return
+            tied = self._last_vote_tied
+            self._write_system(f"⚔ runoff entre {len(tied)} agentes empatados: " + ", ".join(tied))
+            self.run_worker(self._run_runoff(),
+                            exclusive=False, thread=False)
+        elif cmd == "continue":
+            self._load_last_transcript()
+        else:
+            self._write_system(f"comando desconhecido: /{cmd}. Use /help.")
+
+    async def _run_vote(self, proposta: str):
+        from war_room.orchestrator import parse_vote
+        sim_voters = []
+        nao_voters = []
+        async for msg in self.orch.vote(proposta):
+            self.orch.post(msg)
+            self._write_msg(msg)
+            self._mark_done(msg.sender)
+            self._refresh_status()
+            # Track votos pra runoff
+            if msg.kind == "vote" and msg.sender != "system":
+                v = parse_vote(msg.text)
+                if v is True:
+                    sim_voters.append(msg.sender)
+                elif v is False:
+                    nao_voters.append(msg.sender)
+
+        # Empate → guarda state pra /runoff
+        if len(sim_voters) == len(nao_voters) and (sim_voters or nao_voters):
+            self._last_vote_tied = sim_voters + nao_voters
+            self._last_vote_proposta = proposta
+            self._write_system(
+                f"⚖ empate detectado entre {len(self._last_vote_tied)} agentes — use /runoff pra desempatar"
+            )
+        else:
+            self._last_vote_tied = None
+
+    async def _run_debate(self, topic: str, rounds: int):
+        async for msg in self.orch.debate(topic, rounds=rounds):
+            self.orch.post(msg)
+            self._write_msg(msg)
+            self._mark_done(msg.sender)
+            self._refresh_status()
+
+    async def _run_plan(self, objective: str):
+        # 1. Qdrant context
+        qdrant_ctx = ""
+        if self.cfg.auto_qdrant_search:
+            self._write_system("🔍 buscando memória Qdrant pra contextualizar plano...")
+            qdrant_ctx = await fetch_context(objective, top_k=5, score_threshold=0.30)
+            n = qdrant_ctx.count("• (") if qdrant_ctx else 0
+            self._write_system(
+                f"✓ {n} memórias encontradas" if n else "✓ sem memórias relevantes"
+            )
+
+        # 2. Pede plano ao Claude
+        plan, raw, err = await self.orch.make_plan(objective, qdrant_ctx)
+        self._mark_done("claude")
+        if err:
+            self._write_system(f"⚠ erro montando plano: {err}")
+            return
+        if not plan:
+            self._write_system("⚠ plano inválido")
+            return
+
+        # 3. Salva pra /exec
+        self._last_plan = plan
+        self._last_objective = objective
+        self._last_qdrant_ctx = qdrant_ctx
+
+        # 4. Mostra preview
+        log = self.query_one("#chat", RichLog)
+        log.write("\n[bold green]═══ PLANO PROPOSTO ═══[/]")
+        steps = plan.get("plan", [])
+        for s in steps:
+            agent = s.get("agent", "?")
+            p = self.orch.personas.get(agent)
+            emoji = p.emoji if p else "🤷"
+            name = p.name if p else agent
+            deps = s.get("depends_on") or []
+            deps_str = f" [dim](depende: {deps})[/]" if deps else ""
+            log.write(f"  [bold]{s.get('step', '?')}.[/] {emoji} [bold]{name}[/]: {s.get('task', '?')}{deps_str}")
+
+        risks = plan.get("risks") or []
+        if risks:
+            log.write("\n[yellow][bold]Riscos:[/]")
+            for r in risks:
+                log.write(f"  • [yellow]{r}[/]")
+
+        est = plan.get("estimated_minutes")
+        if est:
+            log.write(f"\n[dim]Estimativa: ~{est} min[/]")
+
+        log.write("\n[bold cyan]Use /exec para executar.[/]")
+
+    async def _run_exec(self):
+        plan = self._last_plan
+        objective = self._last_objective
+        qdrant_ctx = self._last_qdrant_ctx
+        async for msg in self.orch.execute_plan(plan, objective, qdrant_ctx):
+            self.orch.post(msg) if msg.kind != "system" else None
+            self._write_msg(msg)
+            if msg.sender in self.orch.personas:
+                self._mark_done(msg.sender)
+            self._refresh_status()
+
+    # ===== JOBS BACKGROUND =====
+
+    def _start_job(self, name: str) -> str:
+        self._job_counter += 1
+        job_id = f"job{self._job_counter}"
+        self.jobs[job_id] = {
+            "name": name,
+            "started_at": time.time(),
+            "status": "running",
+            "ended_at": None,
+            "result": None,
+            "cancel": False,
+        }
+        return job_id
+
+    def _finish_job(self, job_id: str, status: str = "done", result: str = "") -> None:
+        if job_id in self.jobs:
+            self.jobs[job_id]["status"] = status
+            self.jobs[job_id]["ended_at"] = time.time()
+            self.jobs[job_id]["result"] = result
+
+    def _list_jobs(self) -> None:
+        if not self.jobs:
+            self._write_system("nenhum job em background.")
+            return
+        log = self.query_one("#chat", RichLog)
+        log.write("\n[bold cyan]═══ JOBS ═══[/]")
+        now = time.time()
+        for jid, j in sorted(self.jobs.items()):
+            elapsed = (j["ended_at"] or now) - j["started_at"]
+            status = j["status"]
+            color = {
+                "running": "yellow",
+                "done": "green",
+                "failed": "red",
+                "cancelled": "dim",
+            }.get(status, "white")
+            log.write(
+                f"  [{color}]{jid}[/]  [dim]{j['name']}[/]  "
+                f"[{color}]{status}[/]  [dim]{elapsed:.0f}s[/]"
+            )
+            if j.get("result"):
+                log.write(f"     [dim]→ {j['result'][:120]}[/]")
+
+    def _cancel_job(self, job_id: str) -> None:
+        if job_id not in self.jobs:
+            self._write_system(f"job {job_id} não existe.")
+            return
+        j = self.jobs[job_id]
+        if j["status"] != "running":
+            self._write_system(f"job {job_id} já terminou (status={j['status']}).")
+            return
+        j["cancel"] = True
+        self._finish_job(job_id, "cancelled", "cancelado pelo usuário")
+        self._write_system(f"⊘ job {job_id} marcado pra cancelar (efetivo no próximo step)")
+
+    async def _run_whisper(self, targets, msg):
+        """Chamada privada: não posta no history (não vira contexto dos outros)."""
+        qdrant_ctx = ""
+        if self.cfg.auto_qdrant_search:
+            qdrant_ctx = await fetch_context(msg, top_k=3, score_threshold=0.30)
+        # Marca pending
+        for k in targets:
+            self._mark_pending(k)
+        # Roda em paralelo sem postar no orch.history
+        async for reply in self.orch.fan_out(targets, "Pedro", msg, qdrant_ctx,
+                                              on_event_factory=self._make_event_handler):
+            # NÃO chama self.orch.post(reply) — fica fora do histórico
+            self._write_msg(reply)
+            self._mark_done(reply.sender)
+
+    async def _run_runoff(self):
+        """Re-vota com apenas os agentes do empate. Usa última proposta."""
+        proposta = getattr(self, "_last_vote_proposta", None) or "(proposta perdida)"
+        tied = self._last_vote_tied
+        self._write_system(f"🗳️  runoff: \"{proposta}\"")
+        # Mark pending dos empatados
+        for k in tied:
+            self._mark_pending(k)
+        # Chama vote_one direto pros empatados
+        import asyncio as _asyncio
+        from war_room.orchestrator import parse_vote
+        tasks = {_asyncio.create_task(self.orch.vote_one(k, proposta)): k for k in tied}
+        sim = 0; nao = 0
+        for coro in _asyncio.as_completed(tasks):
+            reply = await coro
+            self.orch.post(reply)
+            self._write_msg(reply)
+            self._mark_done(reply.sender)
+            v = parse_vote(reply.text)
+            if v is True:
+                sim += 1
+            elif v is False:
+                nao += 1
+        outcome = "APROVADO" if sim > nao else "REJEITADO" if nao > sim else "AINDA EMPATE"
+        self._write_system(f"📊 RUNOFF: SIM={sim} NÃO={nao} → {outcome}")
+        # Limpa tied state se desempatou
+        if outcome != "AINDA EMPATE":
+            self._last_vote_tied = None
+
+    def _load_last_transcript(self) -> None:
+        """Carrega último transcript salvo e injeta no orch.history (read-only context)."""
+        from pathlib import Path
+        transcripts_dir = Path.home() / "insight360" / "war-room" / "transcripts"
+        if not transcripts_dir.exists():
+            self._write_system("sem dir de transcripts.")
+            return
+        files = sorted(transcripts_dir.glob("session-*.md"), reverse=True)
+        # Pula o transcript da sessão atual
+        current_path = str(self.transcript.path)
+        for f in files:
+            if str(f) == current_path:
+                continue
+            content = f.read_text(encoding="utf-8")
+            self._write_system(f"📂 carregando {f.name} ({len(content)} chars) como contexto...")
+            # Injeta como msg system única — não polui o display, só vira recent_chat
+            from war_room.orchestrator import ChatMessage
+            ctx_msg = ChatMessage(
+                sender="system",
+                text=f"[CONTEXTO DA SESSÃO ANTERIOR - {f.name}]\n" + content[-3000:],
+                kind="system",
+            )
+            self.orch.history.append(ctx_msg)
+            self._write_system(f"✓ últimos 3KB injetados no contexto. Agentes verão isso na próxima msg.")
+            return
+        self._write_system("nenhum transcript anterior encontrado.")
+
+    async def _run_exec_tracked(self, job_id: str):
+        """execute_plan tracked como job — checa cancel entre steps."""
+        plan = self._last_plan
+        objective = self._last_objective
+        qdrant_ctx = self._last_qdrant_ctx
+        step_count = 0
+        try:
+            async for msg in self.orch.execute_plan(plan, objective, qdrant_ctx):
+                # Check cancel
+                if self.jobs.get(job_id, {}).get("cancel"):
+                    self._write_system(f"⊘ {job_id} cancelado.")
+                    return
+                self.orch.post(msg) if msg.kind != "system" else None
+                self._write_msg(msg)
+                if msg.sender in self.orch.personas:
+                    self._mark_done(msg.sender)
+                self._refresh_status()
+                if msg.kind != "system":
+                    step_count += 1
+            self._finish_job(job_id, "done", f"{step_count} steps executados")
+        except Exception as e:
+            self._finish_job(job_id, "failed", f"{type(e).__name__}: {e}")
+            raise
+
+    def action_clear(self) -> None:
+        self.query_one("#chat", RichLog).clear()

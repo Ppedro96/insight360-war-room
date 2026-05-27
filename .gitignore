@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# War Room runtime
+sandbox/
+transcripts/
+*.log
+
+# Local config (tem OpenRouter API key real)
+.env
+config.local.json
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test
+/tmp/smoke_*.py
