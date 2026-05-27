@@ -14,7 +14,11 @@ from war_room.personas import (
 )
 
 # Sandbox dir: dir vazio pra CLIs não auto-explorarem nada
-SANDBOX_CWD = str(Path.home() / "insight360" / "war-room" / "sandbox")
+# Modo edit: agentes rodam no repo root pra poderem ver/editar código.
+# Antes era sandbox/ vazio. Mudança em v0.8 — Pedro quer agentes podendo
+# fazer melhorias direto. Git push é bloqueado via .git/hooks/pre-push.
+REPO_CWD = str(Path.home() / "insight360" / "war-room")
+SANDBOX_CWD = REPO_CWD  # alias retrocompat
 Path(SANDBOX_CWD).mkdir(parents=True, exist_ok=True)
 
 
@@ -233,12 +237,14 @@ async def invoke_subprocess(
     cwd: Optional[str] = None,
     cmd_override: Optional[list[str]] = None,
 ) -> tuple[str, float, Optional[str]]:
-    """Subprocess CLI headless rodando em sandbox dir vazio.
+    """Subprocess CLI headless rodando no repo root (modo edit v0.8+).
     cmd_override: substitui persona.cmd (usado por /exec-mcp).
     """
     env = os.environ.copy()
     if persona.extra_env:
         env.update(persona.extra_env)
+    # v0.8: marca env pra .git/hooks/pre-push detectar e bloquear push automático
+    env["WAR_ROOM_AGENT_CLI"] = persona.key
     cmd = list(cmd_override or persona.cmd) + [prompt]
     start = time.monotonic()
     try:
@@ -302,6 +308,8 @@ async def invoke_subprocess_streaming(
     else:
         base_cmd = persona.cmd
     cmd = list(base_cmd) + [prompt]
+    # v0.8: env var pra hook git pre-push detectar agente
+    env["WAR_ROOM_AGENT_CLI"] = persona.key
     start = time.monotonic()
     full_text = ""
     err: Optional[str] = None

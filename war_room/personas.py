@@ -31,37 +31,37 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
         # Claude: -p text, sem auto-explore (passamos cwd vazio)
         Persona("claude", "Claude", "Tech Lead",
                 "#5b9bd5", "🤖",
-                ["claude", "-p", "--output-format", "text"],
+                # v0.8: modo edit por default — --permission-mode=acceptEdits ativo
+                ["claude", "-p", "--output-format", "text", "--permission-mode", "acceptEdits"],
                 weight=3,
                 stream_tools=True,
-                cmd_streaming=["claude", "-p", "--output-format", "stream-json", "--verbose"],
-                # /exec-mcp: Claude usa --permission-mode=acceptEdits pra autorizar MCP tool calls
+                cmd_streaming=["claude", "-p", "--output-format", "stream-json", "--verbose",
+                               "--permission-mode", "acceptEdits"],
                 cmd_mcp_exec=["claude", "-p", "--output-format", "text",
                               "--permission-mode", "acceptEdits"],
-                # /exec-mcp + streaming: tool calls visíveis ao vivo
                 cmd_mcp_exec_streaming=["claude", "-p",
                                          "--output-format", "stream-json", "--verbose",
                                          "--permission-mode", "acceptEdits"]),
         # Codex: --sandbox read-only impede write/exploration
         Persona("codex", "Codex", "Senior Dev",
                 "#10a37f", "💻",
+                # v0.8: modo edit por default — workspace-write ativo
                 ["codex", "exec",
                  "--skip-git-repo-check",
-                 "--sandbox", "read-only"],
+                 "--sandbox", "workspace-write"],
                 weight=3,
-                # /exec-mcp: Codex usa --sandbox=workspace-write pra permitir tool calls (mas ainda no sandbox CWD)
                 cmd_mcp_exec=["codex", "exec",
                               "--skip-git-repo-check",
                               "--sandbox", "workspace-write"]),
         # Gemini: --approval-mode plan = read-only mode
         Persona("gemini", "Gemini", "Code Reader (1M ctx)",
                 "#ff8c00", "📖",
+                # v0.8: modo edit por default — --approval-mode=yolo ativo
                 ["gemini",
-                 "--approval-mode", "plan",
+                 "--approval-mode", "yolo",
                  "--skip-trust",
                  "-p"],
                 weight=3,
-                # /exec-mcp: Gemini usa --approval-mode=yolo pra auto-aprovar tool calls
                 cmd_mcp_exec=["gemini",
                               "--approval-mode", "yolo",
                               "--skip-trust",

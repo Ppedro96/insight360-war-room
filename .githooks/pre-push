@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# War Room: bloqueia git push automático feito por agentes IA.
+#
+# Como funciona:
+# - War-room app spawna CLIs (claude/codex/gemini/...) com env WAR_ROOM_AGENT_CLI=<key>
+# - Env é herdada pelo CLI e por seus filhos (incluindo git push se o agente tentar)
+# - Este hook checa essa env e bloqueia se for agente
+# - Push manual (Pedro/Claude desktop) não tem essa env, passa
+#
+# Override: WAR_ROOM_ALLOW_PUSH=1 git push origin main
+
+# Override explícito
+if [ "${WAR_ROOM_ALLOW_PUSH:-0}" = "1" ]; then
+    exit 0
+fi
+
+# Agente detectado via env herdada
+if [ -n "${WAR_ROOM_AGENT_CLI:-}" ]; then
+    cat >&2 << MSG
+╔══════════════════════════════════════════════════════════════╗
+║  GIT PUSH BLOQUEADO                                          ║
+║                                                              ║
+║  Agente IA detectado: ${WAR_ROOM_AGENT_CLI}
+║                                                              ║
+║  Agentes podem editar código, mas push fica com Pedro.       ║
+║                                                              ║
+║  Pra liberar manualmente:                                    ║
+║    WAR_ROOM_ALLOW_PUSH=1 git push origin main                ║
+╚══════════════════════════════════════════════════════════════╝
+MSG
+    exit 1
+fi
+
+# Push manual: passa
+exit 0
