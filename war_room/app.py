@@ -34,6 +34,11 @@ SLASH_HELP = """\
   [cyan]/exec-mcp @ag query[/cyan]  → força agente a usar MCPs (supabase/notion/qdrant)
   [cyan]/sync[/cyan]                → git pull + hot reload (personas/adapters/orch) sem perder chat
   [cyan]/sync check[/cyan]          → mostra HEAD atual + se há atualizações remotas
+  [cyan]/project new <nome>[/cyan]  → criar projeto novo em /mnt/hd/war-projects/
+  [cyan]/project open <nome>[/cyan] → abrir projeto (CWD muda, contexto auto-carregado)
+  [cyan]/project list[/cyan]        → listar projetos ativos + archived
+  [cyan]/project archive <nome>[/cyan] → mover pra _archived/
+  [cyan]/project tag v0.X[/cyan]    → criar git tag + entrada no CHANGELOG
   [cyan]/mode mention[/cyan]        → muda modo
   [cyan]/mode freeforall[/cyan]
   [cyan]/agents[/cyan]              → lista agentes ativos
@@ -87,6 +92,7 @@ class WarRoomApp(App):
         super().__init__()
         self.cfg = cfg
         personas = build_personas(cfg.openrouter_model)
+        self.current_project = None  # {name, path, yaml, briefing}
         # aplica enabled da config — mas respeita personas que se auto-desabilitam
         # (ex: grok-imagine sem XAI_API_KEY no env)
         import os as _os
@@ -119,13 +125,7 @@ class WarRoomApp(App):
         self.title = "Insight 360 — War Room"
         self.sub_title = f"modo: {self.cfg.mode}  ·  {len(self.orch.enabled())} agentes"
         log = self.query_one("#chat", RichLog)
-        active = ", ".join(
-            f"[{p.color}]{p.emoji} {p.name}[/]"
-            for p in self.orch.enabled()
-        )
-        log.write(f"[b]War Room iniciado.[/b]  Agentes: {active}")
-        log.write(SLASH_HELP)
-        log.write(f"[dim]Transcript: {self.transcript.path}[/]")
+        self._render_splash(log)
         self.query_one(Input).focus()
         # Timer pra spinner ao vivo (refresh elapsed time a cada 0.5s)
         self.set_interval(0.5, self._refresh_status)
@@ -137,6 +137,79 @@ class WarRoomApp(App):
         # Recupera jobs persistidos (TTL 24h)
         
 
+
+    # ===== SPLASH (fastfetch-style: logo + info compacta) =====
+
+    LOGO_LINES = [
+        "    ██╗    ██╗ █████╗ ██████╗     ██████╗  ██████╗  ██████╗ ███╗   ███╗",
+        "    ██║    ██║██╔══██╗██╔══██╗    ██╔══██╗██╔═══██╗██╔═══██╗████╗ ████║",
+        "    ██║ █╗ ██║███████║██████╔╝    ██████╔╝██║   ██║██║   ██║██╔████╔██║",
+        "    ██║███╗██║██╔══██║██╔══██╗    ██╔══██╗██║   ██║██║   ██║██║╚██╔╝██║",
+        "    ╚███╔███╔╝██║  ██║██║  ██║    ██║  ██║╚██████╔╝╚██████╔╝██║ ╚═╝ ██║",
+        "     ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝    ╚═╝  ╚═╝ ╚═════╝  ╚═════╝ ╚═╝     ╚═╝",
+    ]
+
+    def _render_splash(self, log) -> None:
+        """Splash estilo fastfetch: logo gradient laranja-magenta + info compacta à direita.
+        Sem listar comandos — usa /help pra ver."""
+        from datetime import datetime as _dt
+        from pathlib import Path as _P
+
+        # Gradient laranja → magenta (cor da brand Insight 360)
+        # ff6a3d → ff4b7d → d946a0
+        colors = ["#ff6a3d", "#ff5560", "#ff4b7d", "#e848a0", "#d946a0", "#bc44a8"]
+
+        # Info compacta direita do logo
+        version = "v0.9"
+        try:
+            import subprocess as _sp
+            commit = _sp.check_output(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(_P(__file__).parent.parent),
+                stderr=_sp.DEVNULL, text=True
+            ).strip()
+        except Exception:
+            commit = "?"
+
+        agents = self.orch.enabled()
+        agents_str = " ".join(f"[{p.color}]{p.emoji}[/]" for p in agents)
+        manual_only = [p for p in self.orch.personas.values()
+                       if p.enabled and p.manual_only]
+        manual_str = " ".join(f"[{p.color}]{p.emoji}[/]" for p in manual_only) if manual_only else "[dim]—[/]"
+
+        info_lines = [
+            f"  [bold]Insight 360[/]  ·  War Room {version}  ·  [dim]{commit}[/]",
+            f"  [dim]agentes ativos:[/]  {agents_str}",
+            f"  [dim]manual-only:[/]    {manual_str}",
+            f"  [dim]modo:[/]           [cyan]{self.cfg.mode}[/]",
+            f"  [dim]skill ativa:[/]    {self.active_skill['name'] if self.active_skill else '[dim]—[/]'}",
+            f"  [dim]projeto:[/]        {self.current_project['name'] if self.current_project else '[dim]—[/]'}",
+            f"  [dim]transcript:[/]    {_P(self.transcript.path).name}",
+        ]
+
+        # Renderiza logo gradient
+        log.write("")
+        for i, line in enumerate(self.LOGO_LINES):
+            color = colors[i % len(colors)]
+            log.write(f"[{color}]{line}[/]")
+        log.write("")
+
+        # Info lines
+        for line in info_lines:
+            log.write(line)
+
+        # Footer com prompt pra /help
+        log.write("")
+        log.write("  [dim]digite[/] [bold cyan]/help[/] [dim]pra lista de comandos  ·[/]  "
+                  "[dim]/quit pra sair[/]")
+        log.write("")
+
+        # Avisos importantes (jobs interrompidos)
+        self._load_jobs()
+        interrupted = sum(1 for j in self.jobs.values() if j["status"] == "interrupted")
+        if interrupted:
+            log.write(f"  [yellow]⚠ {interrupted} job(s) interrompido(s) por restart anterior — veja /jobs[/]")
+            log.write("")
 
     # ===== utils =====
 
@@ -416,7 +489,7 @@ class WarRoomApp(App):
                 self._write_system("✓ sem memórias relevantes (agentes respondem só com chat)")
 
         # Injetar skill ativa (se houver)
-        qdrant_ctx = self._inject_skill(qdrant_ctx)
+        qdrant_ctx = self._inject_skill(self._inject_project_context(qdrant_ctx))
 
         # 2. Fan-out com contexto
         async for reply in self.orch.fan_out(targets, sender, text, qdrant_ctx, on_event_factory=self._make_event_handler):
@@ -439,7 +512,7 @@ class WarRoomApp(App):
             )
 
         # Injetar skill ativa
-        qdrant_ctx = self._inject_skill(qdrant_ctx)
+        qdrant_ctx = self._inject_skill(self._inject_project_context(qdrant_ctx))
 
         # 2. Free-for-all: cada agente decide
         self._write_system("💬 modo livre — cada agente decide se contribui (silêncio é OK)")
@@ -470,7 +543,7 @@ class WarRoomApp(App):
             )
 
         # Injetar skill ativa
-        qdrant_ctx = self._inject_skill(qdrant_ctx)
+        qdrant_ctx = self._inject_skill(self._inject_project_context(qdrant_ctx))
 
         # 2. Claude roteia
         self._write_system("🧭 roteando com Claude (Tech Lead)...")
@@ -623,6 +696,10 @@ class WarRoomApp(App):
             self._handle_skill_cmd(arg)
         elif cmd == "sync":
             self.run_worker(self._handle_sync(arg.strip()),
+                            exclusive=False, thread=False)
+            return
+        elif cmd == "project":
+            self.run_worker(self._handle_project(arg.strip()),
                             exclusive=False, thread=False)
             return
         elif cmd == "exec-mcp":
@@ -901,7 +978,7 @@ class WarRoomApp(App):
             qdrant_ctx = await fetch_context(query, top_k=5, score_threshold=0.30)
             n = qdrant_ctx.count("• (") if qdrant_ctx else 0
             self._write_system(f"✓ {n} memórias Qdrant" if n else "✓ sem memórias")
-        qdrant_ctx = self._inject_skill(qdrant_ctx)
+        qdrant_ctx = self._inject_skill(self._inject_project_context(qdrant_ctx))
 
         # 2. Fan-out via call_with_mcp_exec
         import asyncio as _asyncio
@@ -919,6 +996,338 @@ class WarRoomApp(App):
             # Handoffs em mcp-exec também
             if reply.kind == "chat":
                 await self._process_handoffs(reply, query, qdrant_ctx)
+
+    # ===== PROJECTS (/project new|open|list|archive|tag) =====
+
+    WAR_PROJECTS_ROOT = Path("/mnt/hd/war-projects")
+
+    AVAILABLE_TEMPLATES = ["python-saas", "nextjs-app", "n8n-workflow-pack", "static-landing"]
+
+    async def _handle_project(self, arg: str) -> None:
+        """Sub-comandos de /project."""
+        import asyncio as _aio
+        import shlex
+        log = self.query_one("#chat", RichLog)
+
+        if not arg:
+            self._write_system(
+                "uso: /project new|open|list|archive|tag — veja /help"
+            )
+            return
+
+        parts = shlex.split(arg) if arg else []
+        sub = parts[0].lower() if parts else ""
+        rest = parts[1:]
+
+        if sub == "list":
+            await self._project_list()
+        elif sub == "new":
+            await self._project_new(rest)
+        elif sub == "open":
+            await self._project_open(rest)
+        elif sub == "archive":
+            await self._project_archive(rest)
+        elif sub == "tag":
+            await self._project_tag(rest)
+        elif sub == "close":
+            self.current_project = None
+            self._write_system("✓ projeto fechado (CWD volta pro war-room)")
+        else:
+            self._write_system(f"sub-comando /project '{sub}' desconhecido. Use list|new|open|archive|tag|close")
+
+    async def _project_list(self) -> None:
+        log = self.query_one("#chat", RichLog)
+        root = self.WAR_PROJECTS_ROOT
+        if not root.exists():
+            self._write_system(f"⚠ {root} não existe — diretório não criado ainda")
+            return
+        ativos = sorted(
+            p for p in root.iterdir()
+            if p.is_dir() and not p.name.startswith("_") and (p / ".war-room").exists()
+        )
+        archived_dir = root / "_archived"
+        archived = sorted(archived_dir.iterdir()) if archived_dir.exists() else []
+
+        log.write("\n[bold cyan]═══ PROJETOS ═══[/]")
+        if ativos:
+            log.write("[bold]Ativos:[/]")
+            for p in ativos:
+                marker = "[bold green]● aberto[/]" if (
+                    self.current_project and self.current_project["path"] == str(p)
+                ) else "[dim]○[/dim]"
+                # ler descrição do yaml
+                desc = ""
+                yml = p / ".war-room" / "project.yaml"
+                if yml.exists():
+                    for line in yml.read_text().splitlines():
+                        if line.startswith("description:"):
+                            desc = line.split(":", 1)[1].strip()
+                            break
+                log.write(f"  {marker} [bold]{p.name}[/]  [dim]— {desc[:60]}[/]")
+        else:
+            log.write("  [dim](nenhum projeto ativo)[/]")
+        if archived:
+            log.write("[bold]Archived:[/]")
+            for p in archived:
+                if p.is_dir():
+                    log.write(f"  [dim]· {p.name}[/]")
+        log.write("")
+
+    async def _project_new(self, args: list) -> None:
+        """/project new <nome> [template] [-d 'descrição']"""
+        import asyncio as _aio
+        log = self.query_one("#chat", RichLog)
+        if not args:
+            self._write_system("uso: /project new <nome> [template] (templates: " +
+                               ", ".join(self.AVAILABLE_TEMPLATES) + ")")
+            return
+
+        name = args[0].strip().replace(" ", "-").lower()
+        template = "python-saas"  # default
+        description = ""
+        for i, a in enumerate(args[1:], 1):
+            if a in self.AVAILABLE_TEMPLATES:
+                template = a
+            elif a == "-d" and i + 1 < len(args):
+                description = args[i + 1]
+
+        # Validar nome
+        import re as _re
+        if not _re.match(r"^[a-z0-9][a-z0-9\-]*$", name):
+            self._write_system(f"⚠ nome inválido: '{name}'. Use a-z, 0-9, hífen.")
+            return
+
+        root = self.WAR_PROJECTS_ROOT
+        dest = root / name
+        if dest.exists():
+            self._write_system(f"⚠ projeto '{name}' já existe em {dest}")
+            return
+        tpl_dir = root / "_templates" / template
+        if not tpl_dir.exists():
+            self._write_system(f"⚠ template '{template}' não encontrado em {tpl_dir}")
+            return
+
+        self._write_system(f"📦 criando '{name}' (template: {template})...")
+
+        # Copiar template
+        import shutil
+        try:
+            shutil.copytree(str(tpl_dir), str(dest))
+        except Exception as e:
+            self._write_system(f"⚠ erro ao copiar template: {e}")
+            return
+
+        # Substituir placeholders
+        from datetime import datetime as _dt
+        ts = _dt.now().isoformat(timespec="seconds")
+        ts_date = ts[:10]
+        descr_final = description or f"Projeto {name} criado em {ts_date}"
+        name_py = name.replace("-", "_")  # nome python-compatible
+
+        replacements = {
+            "__PROJECT_NAME__": name,
+            "__PROJECT_DESCRIPTION__": descr_final,
+            "__TIMESTAMP__": ts,
+            "___TIMESTAMP_DATE___": ts_date,
+        }
+        # Walk recursivo + substitui em texto + renomeia dirs com __project_name__
+        for p in list(dest.rglob("*")):
+            if p.is_file():
+                try:
+                    content = p.read_text(encoding="utf-8")
+                    new_content = content
+                    for k, v in replacements.items():
+                        new_content = new_content.replace(k, v)
+                    if "__project_name__" in new_content:
+                        new_content = new_content.replace("__project_name__", name_py)
+                    if new_content != content:
+                        p.write_text(new_content, encoding="utf-8")
+                except (UnicodeDecodeError, PermissionError):
+                    pass  # binário ou problema de acesso
+
+        # Renomear pastas com __project_name__
+        for p in list(dest.rglob("__project_name__")):
+            if p.is_dir():
+                new_path = p.with_name(name_py)
+                p.rename(new_path)
+
+        # git init + initial commit
+        async def _gitcmd(*args, cwd=str(dest)):
+            proc = await _aio.create_subprocess_exec(
+                "git", *args, cwd=cwd,
+                stdout=_aio.subprocess.PIPE, stderr=_aio.subprocess.PIPE
+            )
+            await proc.communicate()
+            return proc.returncode
+
+        await _gitcmd("init", "-b", "main")
+        await _gitcmd("add", ".")
+        await _gitcmd("-c", "user.email=ppedro96@users.noreply.github.com",
+                      "-c", "user.name=Pedro Vieira",
+                      "commit", "-m", f"chore: initial commit (template {template})")
+        await _gitcmd("tag", "v0.1", "-m", "initial structure")
+
+        # Atualizar README raiz com novo projeto
+        await self._refresh_root_readme()
+
+        log.write(f"[green]✓ projeto criado:[/] [bold]{dest}[/]")
+        log.write(f"  [dim]template: {template}  ·  git: main @ v0.1[/]")
+        log.write(f"  [dim]use /project open {name} pra começar[/]")
+
+    async def _project_open(self, args: list) -> None:
+        """/project open <nome> — carrega .war-room/ como contexto"""
+        log = self.query_one("#chat", RichLog)
+        if not args:
+            self._write_system("uso: /project open <nome>")
+            return
+        name = args[0]
+        dest = self.WAR_PROJECTS_ROOT / name
+        if not dest.exists():
+            self._write_system(f"⚠ projeto '{name}' não existe")
+            return
+        war_dir = dest / ".war-room"
+        if not war_dir.exists():
+            self._write_system(f"⚠ {dest} não tem .war-room/ — não é projeto war-room")
+            return
+
+        # Carregar yaml + briefing
+        yml = (war_dir / "project.yaml").read_text(encoding="utf-8") if (war_dir / "project.yaml").exists() else ""
+        briefing = (war_dir / "briefing.md").read_text(encoding="utf-8") if (war_dir / "briefing.md").exists() else ""
+        decisions = (war_dir / "decisions.md").read_text(encoding="utf-8") if (war_dir / "decisions.md").exists() else ""
+
+        self.current_project = {
+            "name": name,
+            "path": str(dest),
+            "yaml": yml,
+            "briefing": briefing,
+            "decisions": decisions,
+        }
+
+        log.write(f"\n[bold cyan]📂 projeto aberto:[/] [bold]{name}[/]  [dim]({dest})[/]")
+        log.write(f"  [dim]project.yaml: {len(yml)} chars  ·  briefing: {len(briefing)} chars  ·  decisions: {len(decisions)} chars[/]")
+        log.write(f"  [dim]contexto será injetado nas chamadas dos agentes daqui em diante[/]")
+        log.write("")
+
+    async def _project_archive(self, args: list) -> None:
+        import shutil
+        if not args:
+            self._write_system("uso: /project archive <nome>")
+            return
+        name = args[0]
+        src_p = self.WAR_PROJECTS_ROOT / name
+        if not src_p.exists():
+            self._write_system(f"⚠ projeto '{name}' não existe")
+            return
+        dst_p = self.WAR_PROJECTS_ROOT / "_archived" / name
+        if dst_p.exists():
+            self._write_system(f"⚠ já existe em archived: {dst_p}")
+            return
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src_p), str(dst_p))
+        if self.current_project and self.current_project["name"] == name:
+            self.current_project = None
+        await self._refresh_root_readme()
+        self._write_system(f"✓ '{name}' movido pra _archived/")
+
+    async def _project_tag(self, args: list) -> None:
+        """/project tag v0.X [-m mensagem]"""
+        import asyncio as _aio
+        log = self.query_one("#chat", RichLog)
+        if not args:
+            self._write_system("uso: /project tag v0.X [-m mensagem]")
+            return
+        if not self.current_project:
+            self._write_system("⚠ nenhum projeto aberto. Use /project open <nome>")
+            return
+        tag = args[0]
+        msg = " ".join(args[args.index("-m") + 1:]) if "-m" in args else f"release {tag}"
+
+        cwd = self.current_project["path"]
+        async def _g(*a):
+            proc = await _aio.create_subprocess_exec(
+                "git", *a, cwd=cwd,
+                stdout=_aio.subprocess.PIPE, stderr=_aio.subprocess.PIPE
+            )
+            out, err = await proc.communicate()
+            return proc.returncode, out.decode(), err.decode()
+
+        rc, _, err = await _g("tag", tag, "-m", msg)
+        if rc != 0:
+            self._write_system(f"⚠ git tag falhou: {err[:200]}")
+            return
+
+        # Atualizar CHANGELOG.md (insert no topo)
+        from datetime import datetime as _dt
+        changelog_path = Path(cwd) / "CHANGELOG.md"
+        if changelog_path.exists():
+            old_content = changelog_path.read_text(encoding="utf-8")
+            new_entry = f"\n## {tag} ({_dt.now().date()})\n- {msg}\n"
+            # Inserir após o título
+            lines = old_content.splitlines(keepends=True)
+            for i, line in enumerate(lines):
+                if line.startswith("# Changelog"):
+                    lines.insert(i + 1, new_entry)
+                    break
+            else:
+                lines.insert(0, f"# Changelog{new_entry}")
+            changelog_path.write_text("".join(lines), encoding="utf-8")
+        log.write(f"[green]✓ tag {tag} criada em {self.current_project['name']}[/]")
+        log.write(f"  [dim]msg: {msg}[/]")
+        log.write(f"  [dim]CHANGELOG.md atualizado[/]")
+
+    async def _refresh_root_readme(self) -> None:
+        """Atualiza README.md raiz com lista auto de projetos."""
+        root = self.WAR_PROJECTS_ROOT
+        readme = root / "README.md"
+        if not readme.exists():
+            return
+        ativos = sorted(
+            p for p in root.iterdir()
+            if p.is_dir() and not p.name.startswith("_") and (p / ".war-room").exists()
+        )
+        archived_dir = root / "_archived"
+        archived = sorted(archived_dir.iterdir()) if archived_dir.exists() else []
+
+        new_block_lines = []
+        if ativos:
+            for p in ativos:
+                desc = ""
+                yml = p / ".war-room" / "project.yaml"
+                if yml.exists():
+                    for line in yml.read_text().splitlines():
+                        if line.startswith("description:"):
+                            desc = line.split(":", 1)[1].strip()
+                            break
+                new_block_lines.append(f"- [{p.name}](./{p.name}/) — {desc}")
+        else:
+            new_block_lines.append("_(nenhum projeto ainda — use /project new no War Room)_")
+
+        new_block = "\n".join(new_block_lines)
+        content = readme.read_text(encoding="utf-8")
+        import re as _re
+        content = _re.sub(
+            r"<!-- AUTO_PROJECTS_LIST_START -->.*?<!-- AUTO_PROJECTS_LIST_END -->",
+            f"<!-- AUTO_PROJECTS_LIST_START -->\n{new_block}\n<!-- AUTO_PROJECTS_LIST_END -->",
+            content,
+            flags=_re.DOTALL,
+        )
+        readme.write_text(content, encoding="utf-8")
+
+    def _inject_project_context(self, qdrant_ctx: str) -> str:
+        """Prepend contexto do projeto aberto (yaml + briefing + decisions) ao qdrant_ctx."""
+        if not self.current_project:
+            return qdrant_ctx
+        p = self.current_project
+        block = (
+            f"[PROJETO ATIVO: {p['name']}]\n"
+            f"Path: {p['path']}\n"
+            f"---\n"
+            f"## project.yaml\n{p['yaml']}\n"
+            f"## briefing.md\n{p['briefing'][:2500]}\n"
+            f"## decisions.md\n{p['decisions'][:1500]}\n"
+            f"---\n[FIM CONTEXTO DO PROJETO]\n\n"
+        )
+        return block + (qdrant_ctx or "")
 
     # ===== SYNC (git pull + hot reload sem perder chat) =====
 
