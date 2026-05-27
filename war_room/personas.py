@@ -31,17 +31,17 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
         # Claude: -p text, sem auto-explore (passamos cwd vazio)
         Persona("claude", "Claude", "Tech Lead",
                 "#5b9bd5", "🤖",
-                # v0.8: modo edit por default — --permission-mode=acceptEdits ativo
-                ["claude", "-p", "--output-format", "text", "--permission-mode", "acceptEdits"],
+                # v0.8: modo edit por default — --permission-mode=bypassPermissions ativo
+                ["claude", "-p", "--output-format", "text", "--permission-mode", "bypassPermissions"],
                 weight=3,
                 stream_tools=True,
                 cmd_streaming=["claude", "-p", "--output-format", "stream-json", "--verbose",
-                               "--permission-mode", "acceptEdits"],
+                               "--permission-mode", "bypassPermissions"],
                 cmd_mcp_exec=["claude", "-p", "--output-format", "text",
-                              "--permission-mode", "acceptEdits"],
+                              "--permission-mode", "bypassPermissions"],
                 cmd_mcp_exec_streaming=["claude", "-p",
                                          "--output-format", "stream-json", "--verbose",
-                                         "--permission-mode", "acceptEdits"]),
+                                         "--permission-mode", "bypassPermissions"]),
         # Codex: --sandbox read-only impede write/exploration
         Persona("codex", "Codex", "Senior Dev",
                 "#10a37f", "💻",

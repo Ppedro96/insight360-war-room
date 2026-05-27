@@ -77,12 +77,43 @@ fi
 "$MCP_DIR/.venv/bin/pip" install -q --upgrade pip mcp requests
 say "$C_OK qdrant-insight instalado em $MCP_DIR"
 
+section "4b. MCP n8n-insight (npm + wrapper)"
+# n8n-mcp (community package) — expõe ferramentas pros agentes auditarem n8n
+N8N_MCP_DIR="$HOME/mcp/n8n-insight"
+mkdir -p "$N8N_MCP_DIR"
+if ! command -v n8n-mcp >/dev/null 2>&1; then
+  say "Instalando n8n-mcp globalmente via npm..."
+  npm i -g n8n-mcp 2>&1 | tail -2
+fi
+# Wrapper script com env vars do n8n da Insight 360
+# Você precisa setar N8N_API_KEY antes de rodar install.sh (ou editar o wrapper depois)
+if [ ! -f "$N8N_MCP_DIR/run.sh" ]; then
+  N8N_KEY="${N8N_API_KEY:-PUT_YOUR_N8N_API_KEY_HERE}"
+  N8N_URL="${N8N_API_URL:-https://your-n8n.example.com}"
+  cat > "$N8N_MCP_DIR/run.sh" << EOF
+#!/usr/bin/env bash
+# Wrapper pro n8n-mcp da Insight 360
+export N8N_API_URL="$N8N_URL"
+export N8N_API_KEY="$N8N_KEY"
+export MCP_MODE="stdio"
+export DISABLE_CONSOLE_OUTPUT="true"
+exec "\$(command -v n8n-mcp)" "\$@"
+EOF
+  chmod 700 "$N8N_MCP_DIR/run.sh"
+  say "$C_OK wrapper criado: $N8N_MCP_DIR/run.sh"
+  [ "$N8N_KEY" = "PUT_YOUR_N8N_API_KEY_HERE" ] && say "$C_WARN ⚠ edite $N8N_MCP_DIR/run.sh e cole sua N8N_API_KEY antes de usar"
+else
+  say "$C_OK n8n-insight wrapper já existe"
+fi
+N8N_CMD="$N8N_MCP_DIR/run.sh"
+
 section "5. Configurar MCPs nos CLIs"
 # qdrant-insight em cada CLI (todos via stdio command)
 QDRANT_CMD="$MCP_DIR/run.sh"
 
 if command -v claude >/dev/null 2>&1; then
   claude mcp add qdrant-insight "$QDRANT_CMD" --scope user >/dev/null 2>&1 || true
+  claude mcp add n8n-insight "$N8N_CMD" --scope user >/dev/null 2>&1 || true
   say "$C_OK Claude: qdrant-insight (use 'claude mcp add supabase ...' e 'claude mcp add notion ...' manualmente se quiser remotos)"
 fi
 
@@ -96,6 +127,9 @@ text = cfg.read_text() if cfg.exists() else ""
 block = f'''
 [mcp_servers.qdrant-insight]
 command = "{os.environ["HOME"]}/mcp/qdrant-insight/run.sh"
+
+[mcp_servers."n8n-insight"]
+command = "{os.environ["HOME"]}/mcp/n8n-insight/run.sh"
 '''
 if "[mcp_servers.qdrant-insight]" not in text:
     cfg.write_text(text + block)
@@ -123,14 +157,18 @@ for sub in [".gemini/settings.json", ".gemini/antigravity-cli/settings.json"]:
         cfg["mcpServers"]["qdrant-insight"] = {
             "command": f"{os.environ['HOME']}/mcp/qdrant-insight/run.sh"
         }
-        p.write_text(json.dumps(cfg, indent=2))
         print(f"  ✓ {sub}: qdrant-insight adicionado")
-    else:
-        print(f"  ✓ {sub}: qdrant-insight já configurado")
+    if "n8n-insight" not in cfg["mcpServers"]:
+        cfg["mcpServers"]["n8n-insight"] = {
+            "command": f"{os.environ['HOME']}/mcp/n8n-insight/run.sh"
+        }
+        print(f"  ✓ {sub}: n8n-insight adicionado")
+    p.write_text(json.dumps(cfg, indent=2))
 PYEOF
 
 if command -v grok >/dev/null 2>&1; then
-  grok mcp add qdrant-insight --command "$QDRANT_CMD" >/dev/null 2>&1 || \
+  grok mcp add qdrant-insight --command "$QDRANT_CMD" >/dev/null 2>&1
+  grok mcp add n8n-insight --command "$N8N_CMD" >/dev/null 2>&1 || true || \
     say "$C_WARN grok mcp add falhou — provavelmente já existe"
   say "$C_OK grok: qdrant-insight"
 fi
