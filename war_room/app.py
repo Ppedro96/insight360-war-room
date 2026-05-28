@@ -5,8 +5,11 @@ from datetime import datetime
 from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.containers import Vertical, Horizontal
-from textual.widgets import Header, Footer, Input, RichLog, Static
+from textual.widgets import Header, Footer, Input, RichLog, Static, TextArea, Button
 from textual.binding import Binding
+from textual.message import Message
+import subprocess
+from textual.theme import Theme
 from rich.text import Text
 
 from war_room.config import Config, ensure_dirs
@@ -51,37 +54,166 @@ SLASH_HELP = """\
 """
 
 
-class MultilinePasteInput(Input):
-    """Input que aceita paste com quebras de linha.
+SLASH_COMMANDS = ["help","mode","agents","enable","disable","clear","save","vote",
+                  "debate3","plan","exec","exec-mcp","jobs","cancel","whisper",
+                  "runoff","continue","skill","sync","project","quit"]
 
-    O Input padrão do Textual chama `event.text.splitlines()[0]` no paste,
-    descartando tudo depois do primeiro \n. Isso quebra copy-paste de
-    qualquer texto multi-linha (planos, código, briefs).
 
-    Esta subclasse junta todas as linhas com espaço, preservando o conteúdo.
-    """
+def read_clipboard() -> str:
+    for cmd in (["wl-paste","-n"], ["xclip","-selection","clipboard","-o"], ["xsel","-b"]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+            if r.returncode == 0 and r.stdout:
+                return r.stdout
+        except Exception:
+            continue
+    return ""
 
-    def _on_paste(self, event):
-        if event.text:
-            # Junta linhas, normaliza whitespace mas preserva conteúdo
-            text = " ".join(
-                line.strip() for line in event.text.splitlines()
-                if line.strip()
-            )
-            selection = self.selection
-            if selection.is_empty:
-                self.insert_text_at_cursor(text)
+
+class Composer(TextArea):
+    """Multi-line: Enter envia, Shift/Alt+Enter ou Ctrl+J quebra linha, Tab completa / e @."""
+    MAX_LINES = 6
+
+    class Submitted(Message):
+        def __init__(self, value: str) -> None:
+            self.value = value
+            super().__init__()
+
+    def __init__(self, agent_keys=None, **kw):
+        super().__init__(**kw)
+        self.agent_keys = list(agent_keys or [])
+        self._history: list[str] = []
+        self._hist_idx = None
+        self._cmpl = None
+
+    def _line_col(self):
+        row, col = self.cursor_location
+        lines = self.text.split("\n")
+        if row >= len(lines):
+            row = len(lines) - 1
+        return row, col, lines
+
+    def _cur_token(self):
+        row, col, lines = self._line_col()
+        before = lines[row][:col]
+        i = before.rfind(" ")
+        return before[i+1:]
+
+    def _replace_token(self, new_tok):
+        row, col, lines = self._line_col()
+        before = lines[row][:col]; after = lines[row][col:]
+        i = before.rfind(" ")
+        lines[row] = before[:i+1] + new_tok + after
+        self.clear(); self.insert("\n".join(lines))
+
+    def _complete(self):
+        tok = self._cur_token()
+        # ciclo: token inalterado desde a ultima completacao -> proximo match
+        if self._cmpl and tok == self._cmpl["active"]:
+            m = self._cmpl
+            m["idx"] = (m["idx"] + 1) % len(m["matches"])
+            choice = m["prefix"] + m["matches"][m["idx"]]
+            self._replace_token(choice); m["active"] = choice
+            return True
+        # nova completacao
+        if tok.startswith("/"):
+            base = tok[1:]; pool = SLASH_COMMANDS; pre = "/"
+        elif tok.startswith("@"):
+            base = tok[1:]; pool = self.agent_keys + ["all"]; pre = "@"
+        else:
+            return False
+        matches = [c for c in pool if c.startswith(base)] or pool
+        choice = pre + matches[0]
+        self._replace_token(choice)
+        self._cmpl = {"prefix": pre, "matches": matches, "idx": 0, "active": choice}
+        return True
+
+    def _hist_set(self, val):
+        self.clear(); self.insert(val)
+
+    def _fit(self):
+        n = self.text.count("\n") + 1
+        try:
+            self.styles.height = min(self.MAX_LINES, max(3, n))
+        except Exception:
+            pass
+
+    async def _on_key(self, event) -> None:
+        key = event.key
+        if key == "enter":
+            event.prevent_default(); event.stop()
+            txt = self.text.strip()
+            if txt:
+                self._history.append(txt); self._hist_idx = None
+                self.post_message(self.Submitted(txt)); self.clear()
+            self._fit(); return
+        if key in ("shift+enter", "alt+enter", "ctrl+j"):
+            event.prevent_default(); event.stop()
+            self.insert("\n"); self._fit(); return
+        if key == "tab" and self._complete():
+            event.prevent_default(); event.stop(); return
+        if key == "ctrl+y":
+            event.prevent_default(); event.stop()
+            clip = read_clipboard()
+            if clip:
+                self.insert(clip.replace("\r\n", "\n"))
+            self._fit(); return
+        if key == "escape":
+            event.prevent_default(); event.stop()
+            self.clear(); self._hist_idx = None; self._fit(); return
+        if key == "up" and "\n" not in self.text and self._history:
+            event.prevent_default(); event.stop()
+            self._hist_idx = (len(self._history) - 1) if self._hist_idx is None else max(0, self._hist_idx - 1)
+            self._hist_set(self._history[self._hist_idx]); return
+        if key == "down" and self._hist_idx is not None and "\n" not in self.text:
+            event.prevent_default(); event.stop()
+            if self._hist_idx < len(self._history) - 1:
+                self._hist_idx += 1; self._hist_set(self._history[self._hist_idx])
             else:
-                self.replace(text, *selection)
-        event.stop()
+                self._hist_idx = None; self.clear()
+            return
+        await super()._on_key(event)
+        self._fit()
+
+
+
+INSIGHT_THEME = Theme(
+    name="insight",
+    primary="#a974ff",      # roxo
+    secondary="#e879c7",    # rosa
+    accent="#f0abfc",       # rosa claro / lavanda
+    foreground="#ece7f5",   # branco suave
+    background="#0a0618",   # fundo bem escuro
+    surface="#161029",
+    panel="#211640",
+    success="#5ee0a8",
+    warning="#e8b86b",
+    error="#f4789a",
+    boost="#2a1d52",
+    dark=True,
+    variables={
+        "text-muted": "#8b82a8",
+        "border": "#a974ff",
+        "block-cursor-background": "#a974ff",
+        "block-cursor-foreground": "#0a0618",
+        "block-cursor-text-style": "none",
+    },
+)
 
 
 class WarRoomApp(App):
     CSS = """
-    Screen { layout: vertical; }
-    #chat { height: 1fr; border: round #5b9bd5; padding: 1 2; }
-    #status { height: 1; background: $boost; color: $text; padding: 0 1; }
-    Input { dock: bottom; }
+    Screen { layout: vertical; background: $background; }
+    Header { background: $panel; color: $primary; text-style: bold; }
+    Footer { background: $panel; color: $text-muted; }
+    #chat { height: 1fr; border: round $secondary; padding: 1 2; background: $background; }
+    #status { height: 1; background: $panel; color: $accent; padding: 0 1; text-style: bold; }
+    #bottombar { dock: bottom; height: auto; margin: 0 2 1 2; background: $surface; border: round $primary; padding: 0 1; }
+    #hint { height: 1; padding: 0 1; color: $text-muted; }
+    #inputrow { height: auto; }
+    #composer { width: 1fr; height: 3; max-height: 6; background: transparent; color: $foreground; padding: 0 1; }
+    #paste { width: auto; min-width: 8; height: 3; border: none; background: $primary; color: $background; text-style: bold; margin-left: 1; }
+    #paste:hover { background: $accent; }
     """
     BINDINGS = [
         Binding("ctrl+c", "quit", "Sair", priority=True),
@@ -118,15 +250,25 @@ class WarRoomApp(App):
         yield Header(show_clock=True)
         yield RichLog(id="chat", wrap=True, markup=True, highlight=False)
         yield Static(self._status_text(), id="status")
-        yield MultilinePasteInput(placeholder="Digite mensagem (@all, @claude, /help, /quit) — paste multi-linha vira espaços…")
+        yield Vertical(
+            Static("", id="hint"),
+            Horizontal(
+                Composer(agent_keys=[p.key for p in self.orch.personas.values()], soft_wrap=False, id="composer"),
+                Button("📋 Colar", id="paste", variant="primary"),
+                id="inputrow",
+            ),
+            id="bottombar",
+        )
         yield Footer()
 
     def on_mount(self) -> None:
+        self.register_theme(INSIGHT_THEME)
+        self.theme = "insight"
         self.title = "Insight 360 — War Room"
         self.sub_title = f"modo: {self.cfg.mode}  ·  {len(self.orch.enabled())} agentes"
         log = self.query_one("#chat", RichLog)
         self._render_splash(log)
-        self.query_one(Input).focus()
+        self.query_one(Composer).focus()
         # Timer pra spinner ao vivo (refresh elapsed time a cada 0.5s)
         self.set_interval(0.5, self._refresh_status)
         # Carrega jobs persistidos (running -> marca como interrupted)
@@ -155,12 +297,12 @@ class WarRoomApp(App):
         from datetime import datetime as _dt
         from pathlib import Path as _P
 
-        # Gradient laranja → magenta (cor da brand Insight 360)
-        # ff6a3d → ff4b7d → d946a0
-        colors = ["#ff6a3d", "#ff5560", "#ff4b7d", "#e848a0", "#d946a0", "#bc44a8"]
+        # Gradient roxo → rosa (brand Insight 360 — tema escuro)
+        # a974ff → e879c7 → f0abfc
+        colors = ["#8b5cf6", "#a974ff", "#c06ae8", "#d76bd0", "#e879c7", "#f0abfc"]
 
         # Info compacta direita do logo
-        version = "v0.9"
+        version = "v0.14"
         try:
             import subprocess as _sp
             commit = _sp.check_output(
@@ -416,9 +558,53 @@ class WarRoomApp(App):
 
     # ===== eventos =====
 
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
+    def _update_hint(self, text: str) -> None:
+        from war_room.orchestrator import parse_mentions
+        import re as _re
+        hint = self.query_one("#hint", Static)
+        t = text.strip()
+        if not t:
+            hint.update("[dim]Enter envia · Ctrl+J nova linha · Tab completa / e @ · Ctrl+Y ou 📋 cola[/]")
+            return
+        if t.startswith("/"):
+            cmd = t[1:].split(" ")[0] if len(t) > 1 else ""
+            if cmd in SLASH_COMMANDS:
+                hint.update(f"[bold #a974ff]/{cmd}[/] [green]✓[/]")
+            else:
+                ms = [c for c in SLASH_COMMANDS if c.startswith(cmd)]
+                if ms:
+                    hint.update("[dim]↹[/] " + "  ".join(f"[#a974ff]/{m}[/]" for m in ms[:8]))
+                else:
+                    hint.update(f"[red]✗ /{cmd}[/] [dim]desconhecido[/]")
+            return
+        if "@" in t:
+            valid = set(self.orch.personas.keys()) | {"all"}
+            parts = []
+            for r in _re.findall(r"@([a-zA-Z][\w-]*)", t):
+                ok = any(k.startswith(r.lower()) for k in valid)
+                parts.append(f"[green]@{r}[/]" if ok else f"[red]@{r}?[/]")
+            keys = parse_mentions(t, list(self.orch.personas.values()))
+            names = ", ".join(self.orch.personas[k].name for k in keys if k in self.orch.personas)
+            hint.update("→ " + " ".join(parts) + (f"  [dim]({names})[/]" if names else ""))
+            return
+        hint.update(f"[dim]modo {self.cfg.mode} · Enter envia[/]")
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        try:
+            self._update_hint(self.query_one(Composer).text)
+        except Exception:
+            pass
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "paste":
+            comp = self.query_one(Composer)
+            clip = read_clipboard()
+            if clip:
+                comp.insert(clip.replace("\r\n", "\n"))
+            comp.focus()
+
+    async def on_composer_submitted(self, event: Composer.Submitted) -> None:
         text = event.value.strip()
-        event.input.value = ""
         if not text:
             return
 
