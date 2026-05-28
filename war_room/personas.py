@@ -23,6 +23,7 @@ class Persona:
     cmd_mcp_exec: Optional[list[str]] = None  # cmd com auto-approve pra /exec-mcp (executa tool calls)
     cmd_mcp_exec_streaming: Optional[list[str]] = None  # cmd streaming + auto-approve (Claude only)
     manual_only: bool = False  # Se True, excluído de @all/vote/debate/freeforall — só @explícito ou HANDOFF
+    low_quota: bool = False  # Se True, fica FORA do freeforall automático (spray por msg). Continua em @mention/@all/vote/debate. Pra free tier (cursor/copilot).
 
 
 def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
@@ -99,6 +100,7 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 ["cursor-agent", "-p", "--output-format", "text",
                  "--force", "--approve-mcps", "--model", "auto"],
                 weight=3,
+                low_quota=True,
                 cmd_mcp_exec=["cursor-agent", "-p", "--output-format", "text",
                               "--force", "--approve-mcps", "--model", "auto"]),
         # Copilot: GitHub Copilot CLI. --allow-all (tools+paths+urls), -s output limpo,
@@ -108,6 +110,7 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 "#e3b341", "🧭",
                 ["copilot", "--allow-all", "--no-ask-user", "-s", "-p"],
                 weight=2,
+                low_quota=True,
                 cmd_mcp_exec=["copilot", "--allow-all", "--no-ask-user", "-s", "-p"]),
         # Grok-Imagine: HTTP API xAI grok-2-image (gera PNG)
         # enabled=False se XAI_API_KEY não estiver no env

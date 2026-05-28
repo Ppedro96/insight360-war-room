@@ -179,7 +179,9 @@ class Orchestrator:
         Garante que pelo menos Claude responda se ninguém quiser.
         Yields ChatMessage só pros que NÃO mandaram /skip.
         """
-        targets = [p.key for p in self.fan_out_targets()]
+        # low_quota (cursor/copilot free tier) ficam FORA do spray automático por mensagem
+        # — continuam disponíveis via @explícito, @all, /vote, /debate.
+        targets = [p.key for p in self.fan_out_targets() if not p.low_quota]
         responded = []
 
         # Fan-out perguntando se contribuem
