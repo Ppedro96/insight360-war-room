@@ -46,13 +46,18 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
         Persona("codex", "Codex", "Senior Dev",
                 "#10a37f", "💻",
                 # v0.8: modo edit por default — workspace-write ativo
+                # v0.12: -a never libera MCP writes (qdrant, n8n, supabase, notion)
+                # sandbox=workspace-write ainda limita filesystem ao war-room
+                # v0.13: --dangerously-bypass-approvals-and-sandbox libera MCP write
+                # (-a never sozinho não funciona — sandbox bloqueia MCP tool calls)
+                # Guardrails operacionais em ~/.codex/AGENTS.md (no infra, no DROP, etc)
                 ["codex", "exec",
                  "--skip-git-repo-check",
-                 "--sandbox", "workspace-write"],
+                 "--dangerously-bypass-approvals-and-sandbox"],
                 weight=3,
                 cmd_mcp_exec=["codex", "exec",
                               "--skip-git-repo-check",
-                              "--sandbox", "workspace-write"]),
+                              "--dangerously-bypass-approvals-and-sandbox"]),
         # Gemini: --approval-mode plan = read-only mode
         Persona("gemini", "Gemini", "Code Reader (1M ctx)",
                 "#ff8c00", "📖",
@@ -66,15 +71,17 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                               "--approval-mode", "yolo",
                               "--skip-trust",
                               "-p"]),
-        # Antigravity: -p só, já é rápido
+        # Antigravity: v0.13 — --dangerously-skip-permissions libera MCP write
+        # (herda MCP servers do ~/.gemini/antigravity-cli/settings.json)
         Persona("antigravity", "Antigravity", "Async Worker",
                 "#9b59b6", "🚀",
-                ["agy", "-p"],
+                ["agy", "--dangerously-skip-permissions", "-p"],
                 weight=1),
-        # Grok: --single = one-shot stdout
+        # Grok: v0.13 — --always-approve libera MCP write sem prompt
+        # --single = one-shot stdout, --output-format plain (default ok)
         Persona("grok", "Grok", "Red Team",
                 "#dc143c", "🔴",
-                ["grok", "--single"],
+                ["grok", "--always-approve", "--single"],
                 weight=1),
         # OpenCode: HTTP direto OpenRouter
         Persona("opencode", "OpenCode", "Junior (OpenRouter)",
