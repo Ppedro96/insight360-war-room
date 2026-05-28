@@ -196,6 +196,37 @@ if p.parent.exists():
         print("  ✓ opencode: qdrant-insight já configurado")
 PYEOF
 
+# Cursor: ~/.cursor/mcp.json (schema mcpServers) + enable (aprova persistente).
+# stdio, sem OAuth. --approve-mcps no cmd do war-room cobre o headless.
+if command -v cursor-agent >/dev/null 2>&1; then
+  python3 - <<PYEOF
+import json, os
+from pathlib import Path
+p = Path.home() / ".cursor" / "mcp.json"
+p.parent.mkdir(parents=True, exist_ok=True)
+cfg = {}
+if p.exists():
+    try: cfg = json.loads(p.read_text())
+    except: cfg = {}
+cfg.setdefault("mcpServers", {})
+h = os.environ["HOME"]
+cfg["mcpServers"].setdefault("qdrant-insight", {"command": f"{h}/mcp/qdrant-insight/run.sh"})
+cfg["mcpServers"].setdefault("n8n-insight", {"command": f"{h}/mcp/n8n-insight/run.sh"})
+p.write_text(json.dumps(cfg, indent=2))
+print("  ✓ cursor: ~/.cursor/mcp.json")
+PYEOF
+  cursor-agent mcp enable qdrant-insight >/dev/null 2>&1 || true
+  cursor-agent mcp enable n8n-insight >/dev/null 2>&1 || true
+  say "$C_OK cursor: qdrant-insight + n8n-insight (enabled)"
+fi
+
+# Copilot: copilot mcp add (stdio, sem OAuth; GitHub MCP já vem embutido)
+if command -v copilot >/dev/null 2>&1; then
+  copilot mcp add qdrant-insight -- "$QDRANT_CMD" >/dev/null 2>&1 || true
+  copilot mcp add n8n-insight -- "$N8N_CMD" >/dev/null 2>&1 || true
+  say "$C_OK copilot: qdrant-insight + n8n-insight"
+fi
+
 section "6. Onboarding compartilhado"
 ONB="$REPO_DIR/AGENT-ONBOARDING-INSIGHT360.md"
 if [ -f "$ONB" ]; then
@@ -205,6 +236,8 @@ if [ -f "$ONB" ]; then
   [ -d "$HOME/.gemini/antigravity-cli" ] && cp -f "$ONB" "$HOME/.gemini/antigravity-cli/GEMINI.md" && say "$C_OK ~/.gemini/antigravity-cli/GEMINI.md"
   [ -d "$HOME/.config/opencode" ] && cp -f "$ONB" "$HOME/.config/opencode/AGENTS.md" && say "$C_OK ~/.config/opencode/AGENTS.md"
   [ -d "$HOME/.grok" ] && cp -f "$ONB" "$HOME/.grok/INSIGHT360.md" && say "$C_OK ~/.grok/INSIGHT360.md"
+  # Cursor + Copilot leem AGENTS.md do cwd (repo). Symlink = fonte única.
+  ln -sf "AGENT-ONBOARDING-INSIGHT360.md" "$REPO_DIR/AGENTS.md" && say "$C_OK $REPO_DIR/AGENTS.md (cursor+copilot)"
 else
   say "$C_WARN $ONB não encontrado — crie/atualize antes de copiar pros CLIs"
 fi
@@ -228,7 +261,7 @@ if [ ! -f "$CFG" ]; then
   "mode": "mention",
   "openrouter_key": "$OR_KEY",
   "openrouter_model": "openai/gpt-oss-120b:free",
-  "enabled_agents": ["claude", "codex", "gemini", "antigravity", "grok", "opencode"],
+  "enabled_agents": ["claude", "codex", "gemini", "antigravity", "grok", "opencode", "cursor", "copilot"],
   "semaphore": 3,
   "auto_qdrant_search": true,
   "auto_qdrant_save": true,
