@@ -90,6 +90,25 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 weight=1,
                 adapter="openrouter",
                 openrouter_model=or_model),
+        # Cursor: cursor-agent print mode. Free plan = SÓ modelo "auto"
+        # (named models bloqueados no free). -f/--force auto-aprova comandos,
+        # --approve-mcps auto-aprova MCP (~/.cursor/mcp.json, só em headless).
+        # NOTA: -p tem histórico de hang em terminal interativo; aqui stdin=DEVNULL+timeout resolve.
+        Persona("cursor", "Cursor", "Code Surgeon",
+                "#22d3ee", "⚡",
+                ["cursor-agent", "-p", "--output-format", "text",
+                 "--force", "--approve-mcps", "--model", "auto"],
+                weight=3,
+                cmd_mcp_exec=["cursor-agent", "-p", "--output-format", "text",
+                              "--force", "--approve-mcps", "--model", "auto"]),
+        # Copilot: GitHub Copilot CLI. --allow-all (tools+paths+urls), -s output limpo,
+        # --no-ask-user evita travar perguntando. MCP em ~/.copilot/mcp-config.json + GitHub MCP embutido.
+        # Auth via /login (keyring) — herda DBus do konsole quando invocado pelo war-room.
+        Persona("copilot", "Copilot", "GitHub Native",
+                "#e3b341", "🧭",
+                ["copilot", "--allow-all", "--no-ask-user", "-s", "-p"],
+                weight=2,
+                cmd_mcp_exec=["copilot", "--allow-all", "--no-ask-user", "-s", "-p"]),
         # Grok-Imagine: HTTP API xAI grok-2-image (gera PNG)
         # enabled=False se XAI_API_KEY não estiver no env
         # manual_only=True: NÃO entra em @all/vote/debate — só @grok-imagine direto ou HANDOFF do Claude
@@ -121,7 +140,8 @@ Regras do grupo:
 
 Personas disponíveis pra HANDOFF (use só quando a tarefa pede a expertise dela):
 - @claude (Tech Lead, reasoning/arquitetura), @codex (patches surgical), @gemini (1M ctx, audit), 
-  @antigravity (async longa), @grok (red team, devil's advocate), @opencode (grunt work)
+  @antigravity (async longa), @grok (red team, devil's advocate), @opencode (grunt work),
+  @cursor (cirurgia de código multi-arquivo), @copilot (git/GitHub nativo)
 - @grok-imagine (Image Generator xAI) — **NÃO entra em fan-out**. Use HANDOFF quando precisar 
   de mockup visual, design de UI/app, ilustração ou diagrama de site. Ex: `@hand-off @grok-imagine 
   gerar mockup dashboard SaaS com glassmorphism dark theme`. Só Claude (tech lead) deve delegar 
@@ -328,5 +348,7 @@ PERSONA_TRAITS = {
     "antigravity": "Tarefas async longas em background. Multi-agent harness do Google.",
     "grok": "Red team / devil's advocate. Questiona, encontra bugs, viés diferente.",
     "opencode": "Grunt work barato via OpenRouter. Boilerplate, rename, refactor mecânico.",
+    "cursor": "Cirurgião de código. Edita multi-arquivo com contexto de repo e roda comandos. Forte em refactor preciso e fix localizado num codebase real.",
+    "copilot": "Nativo do GitHub (GitHub MCP embutido). Conhece repo/issues/PRs, bom em tarefas ligadas a git/GitHub e código idiomático.",
     "grok-imagine": "Gera imagens via xAI grok-2-image. Aceita prompt visual e retorna PNG salvo em ~/insight360/war-room/output/.",
 }

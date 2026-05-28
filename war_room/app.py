@@ -302,7 +302,7 @@ class WarRoomApp(App):
         colors = ["#8b5cf6", "#a974ff", "#c06ae8", "#d76bd0", "#e879c7", "#f0abfc"]
 
         # Info compacta direita do logo
-        version = "v0.14"
+        version = "v0.15"
         try:
             import subprocess as _sp
             commit = _sp.check_output(

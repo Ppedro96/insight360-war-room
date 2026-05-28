@@ -21,7 +21,7 @@ def wizard(cfg: Config) -> Config:
     """Wizard primeira execução. Retorna cfg atualizada."""
     c.print(Panel.fit(
         "[bold cyan]Insight 360 — War Room[/]\n"
-        "Sala de chat com 6 agentes IA trabalhando juntos.\n"
+        "Sala de chat com 9 agentes IA trabalhando juntos.\n"
         "[dim]Esta tela aparece só na primeira execução.[/]",
         border_style="cyan",
     ))
@@ -30,6 +30,7 @@ def wizard(cfg: Config) -> Config:
     bins = {
         "claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI",
         "agy": "Antigravity", "grok": "Grok Build", "opencode": "OpenCode",
+        "cursor-agent": "Cursor", "copilot": "GitHub Copilot",
     }
     tbl = Table(title="CLIs detectados", show_header=False, box=None)
     tbl.add_column(style="bold")
@@ -38,7 +39,7 @@ def wizard(cfg: Config) -> Config:
     for binname, label in bins.items():
         if check_cli(binname):
             tbl.add_row(f"✓ {label}", "[green]instalado[/]")
-            available.append(binname.replace("agy", "antigravity"))
+            available.append(binname.replace("agy", "antigravity").replace("cursor-agent", "cursor"))
         else:
             tbl.add_row(f"✗ {label}", "[red]não encontrado[/]")
     c.print(tbl)
