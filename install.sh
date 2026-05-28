@@ -204,6 +204,7 @@ if [ -f "$ONB" ]; then
   [ -d "$HOME/.gemini" ] && cp -f "$ONB" "$HOME/.gemini/GEMINI.md" && say "$C_OK ~/.gemini/GEMINI.md"
   [ -d "$HOME/.gemini/antigravity-cli" ] && cp -f "$ONB" "$HOME/.gemini/antigravity-cli/GEMINI.md" && say "$C_OK ~/.gemini/antigravity-cli/GEMINI.md"
   [ -d "$HOME/.config/opencode" ] && cp -f "$ONB" "$HOME/.config/opencode/AGENTS.md" && say "$C_OK ~/.config/opencode/AGENTS.md"
+  [ -d "$HOME/.grok" ] && cp -f "$ONB" "$HOME/.grok/INSIGHT360.md" && say "$C_OK ~/.grok/INSIGHT360.md"
 else
   say "$C_WARN $ONB não encontrado — crie/atualize antes de copiar pros CLIs"
 fi
