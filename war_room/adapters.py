@@ -231,7 +231,48 @@ async def invoke_xai_image(
         return ("", time.monotonic() - start, f"{type(e).__name__}: {e}")
 
 
+# v0.17: retry automático em erros transient de conexão (socket closed etc).
+# Causa: Claude Code CLI / APIs caem com socket hangup intermitente; sem retry
+# qualquer soluço de rede virava ERR de primeira (incidente 28/05 23:05-23:08).
+TRANSIENT_ERR_PATTERNS = (
+    "socket connection was closed", "socket hang up", "connection reset",
+    "econnreset", "etimedout", "fetch failed", "overloaded",
+    "502", "503", "connection error", "network error",
+)
+
+
+def _is_transient(err: Optional[str]) -> bool:
+    return bool(err) and any(p in err.lower() for p in TRANSIENT_ERR_PATTERNS)
+
+
+# v0.17: buffer do StreamReader no streaming. Default asyncio é 64KB/linha;
+# stream-json com tool_result grande (execute_sql, list workflows n8n) estoura
+# numa linha só -> ValueError "Separator is found, but chunk is longer than limit".
+STREAM_BUFFER_LIMIT = 16 * 1024 * 1024  # 16MB
+
+
 async def invoke_subprocess(
+    persona: Persona,
+    prompt: str,
+    cwd: Optional[str] = None,
+    cmd_override: Optional[list[str]] = None,
+) -> tuple[str, float, Optional[str]]:
+    """Wrapper com retry transient (v0.17): 3 tentativas, backoff 1.5s->3s.
+    Só refaz quando o erro casa TRANSIENT_ERR_PATTERNS; erro real passa direto.
+    """
+    last: tuple[str, float, Optional[str]] = ("", 0.0, None)
+    for attempt in range(3):
+        text, dur, err = await _invoke_subprocess_once(
+            persona, prompt, cwd=cwd, cmd_override=cmd_override)
+        if not _is_transient(err):
+            return (text, dur, err)
+        last = (text, dur, err)
+        if attempt < 2:
+            await asyncio.sleep(1.5 * (attempt + 1))
+    return last
+
+
+async def _invoke_subprocess_once(
     persona: Persona,
     prompt: str,
     cwd: Optional[str] = None,
@@ -286,6 +327,29 @@ async def invoke_subprocess_streaming(
     cwd: Optional[str] = None,
     cmd_override: Optional[list[str]] = None,
 ) -> tuple[str, float, Optional[str]]:
+    """Wrapper com retry transient (v0.17). Só refaz se o erro for transient
+    E NADA de texto tiver sido emitido ainda (text == "") — assim nunca
+    duplica chunks já escritos na tela. 3 tentativas, backoff 1.5s->3s.
+    """
+    last: tuple[str, float, Optional[str]] = ("", 0.0, None)
+    for attempt in range(3):
+        text, dur, err = await _invoke_subprocess_streaming_once(
+            persona, prompt, on_event, cwd=cwd, cmd_override=cmd_override)
+        if not _is_transient(err) or text:
+            return (text, dur, err)
+        last = (text, dur, err)
+        if attempt < 2:
+            await asyncio.sleep(1.5 * (attempt + 1))
+    return last
+
+
+async def _invoke_subprocess_streaming_once(
+    persona: Persona,
+    prompt: str,
+    on_event: Callable[[str, dict], Awaitable[None]],
+    cwd: Optional[str] = None,
+    cmd_override: Optional[list[str]] = None,
+) -> tuple[str, float, Optional[str]]:
     """Roda CLI com --output-format=stream-json e emite eventos por linha.
     Eventos emitidos:
       - ("thinking", {"text": "..."})  — pensamento parcial
@@ -322,6 +386,7 @@ async def invoke_subprocess_streaming(
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd or SANDBOX_CWD,
             env=env,
+            limit=STREAM_BUFFER_LIMIT,
         )
     except FileNotFoundError as e:
         return ("", time.monotonic() - start, f"comando não encontrado: {e}")
