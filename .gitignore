@@ -26,3 +26,6 @@ Thumbs.db
 
 # Test
 /tmp/smoke_*.py
+
+# Subagentes podem criar config local do Grok no cwd
+.grok/
