@@ -1,117 +1,97 @@
 # War Room — Insight 360
 
-TUI multi-agente que orquestra 6 CLIs IA num chat unificado:
-🤖 Claude · 💻 Codex · 📖 Gemini · 🚀 Antigravity · 🔴 Grok · 💰 OpenCode (OpenRouter)
+TUI multi-agente que orquestra **9 CLIs/APIs de IA** num único chat — 8 ativos no fan-out + 1 gerador de imagem sob demanda.
+
+🤖 Claude · 💻 Codex · 📖 Gemini · 🚀 Antigravity · 🔴 Grok · 💰 OpenCode · ⚡ Cursor · 🧭 Copilot · 🎨 Grok-Imagine
 
 ![War Room](assets/war-room-icon.png)
 
 ---
 
+## Agentes (9 registrados · 8 no fan-out)
+
+| Key | Persona | Papel | Adapter | @all |
+|-----|---------|-------|---------|------|
+| `claude` | 🤖 Claude | Tech Lead — delega + streaming de tool calls | CLI | ✅ |
+| `codex` | 💻 Codex | Senior Dev — patches | CLI | ✅ |
+| `gemini` | 📖 Gemini | Code Reader (1M ctx) | CLI | ✅ |
+| `antigravity` | 🚀 Antigravity | Async Worker | CLI | ✅ |
+| `grok` | 🔴 Grok | Red Team | CLI | ✅ |
+| `opencode` | 💰 OpenCode | Junior (OpenRouter free) | HTTP | ✅ |
+| `cursor` | ⚡ Cursor | Code Surgeon | CLI | ✅ † |
+| `copilot` | 🧭 Copilot | GitHub Native | CLI | ✅ † |
+| `grok-imagine` | 🎨 GrokImage | Image Generator (xAI) | HTTP | ❌ ‡ |
+
+† `low_quota`: entram em @all/vote/debate, mas ficam **fora do freeforall automático** (free tier).
+‡ `manual_only`: só responde a `@grok-imagine` direto ou HANDOFF do Claude. Auto-disabled sem `XAI_API_KEY`.
+
+---
+
 ## Instalação rápida (máquina nova)
 
-**Pré-requisitos:** os 6 CLIs IA precisam estar **instalados e autenticados** antes:
-
-| CLI | Comando | Auth |
-|-----|---------|------|
-| Claude Code | `claude` | OAuth no primeiro `claude` |
-| Codex | `codex` | `codex login` |
-| Gemini | `gemini` | `gemini auth` |
-| Antigravity | `agy` | `agy login` |
-| Grok | `grok` | `grok login` |
-| OpenCode | (não obrigatório — usado via HTTP OpenRouter) | — |
-
-**Depois**:
+Pré-requisitos: os CLIs precisam estar **instalados e autenticados** antes — `claude`, `codex`, `gemini`, `agy`, `grok`, `cursor-agent`, `copilot`. OpenCode e Grok-Imagine são HTTP (não precisam de CLI).
 
 ```bash
 git clone https://github.com/Ppedro96/insight360-war-room.git ~/insight360/war-room
 cd ~/insight360/war-room
 cp .env.example .env
-$EDITOR .env   # cola sua OPENROUTER_API_KEY (free tier em openrouter.ai/keys)
+$EDITOR .env   # OPENROUTER_API_KEY (free em openrouter.ai/keys) + XAI_API_KEY (opcional, p/ grok-imagine)
 ./install.sh
 ```
 
-O `install.sh` faz:
-1. Verifica Python ≥3.10
-2. Lista CLIs IA presentes/ausentes
-3. Cria venv + instala `requirements.txt`
-4. Setup do MCP `qdrant-insight` em `~/mcp/qdrant-insight/`
-5. Configura MCPs nos 6 CLIs (claude/codex/gemini/agy/grok/opencode)
-6. Copia onboarding pros 6 lugares
-7. Cria `~/.config/war-room/config.json` com sua OpenRouter key
-8. Cria atalho na área de trabalho (detecta terminal: konsole, gnome-terminal, etc.)
-
-Rode com `./run.sh` ou clique no ícone "war_room" na área de trabalho.
+O `install.sh` cria venv + deps, instala o MCP `qdrant-insight`, configura os MCPs (qdrant + supabase + notion + n8n) nos CLIs, distribui o onboarding e cria atalho na área de trabalho (detecta konsole/gnome-terminal/etc). Rode com `./run.sh` ou pelo ícone.
 
 ---
 
 ## Comandos
 
-### Conversa
-- `@nome msg` — fala com agente (claude, codex, gemini, antigravity, grok, opencode)
-- `@all msg` — todos respondem
-- `@cla msg` — prefix match
-- (sem `@`, modo mention) — Claude **auto-roteia** silenciosamente
-- (modo freeforall) — cada agente decide se contribui ou responde `/skip`
+**Conversa**
+- `@nome msg` · `@all msg` · prefix match (`@cla`)
+- modo mention (sem `@`): Claude **auto-roteia** silenciosamente
+- modo freeforall: cada agente decide contribuir ou dar `/skip`
 
-### Decisão coletiva
-- `/vote <proposta>` — votação SIM/NÃO com resumo
-- `/runoff` — desempata último voto chamando só os empatados
-- `/debate <topico>` — 2 rodadas + síntese (auto-salva no Qdrant)
-- `/debate3 <topico>` — 3 rodadas (mais profundo)
+**Decisão coletiva** — `/vote <proposta>`, `/runoff`, `/debate <tema>`, `/debate3`
 
-### Planejamento e execução
-- `/plan <objetivo>` — Claude monta plano YAML multi-step (preview)
-- `/exec` — executa plano em background (paraleliza por dependências)
-- `/jobs` — lista jobs background
-- `/cancel <job_id>` — cancela job
+**Planejamento** — `/plan <objetivo>`, `/exec`, `/jobs`, `/cancel <id>` (jobs persistidos em `~/.config/war-room/jobs.json`, TTL 24h)
 
-### Conversa lateral
-- `/whisper @agente msg` — chamada privada (não vai pro histórico)
-- `/continue` — retoma últimos 3KB do transcript anterior
+**MCP & Skills** — `/exec-mcp @ag <query>` (força tool calls), `/skill list|<nome>|clear`
 
-### Sessão
-- `/mode mention|freeforall` — alterna modo
-- `/agents` — status dos agentes
-- `/enable <key>` · `/disable <key>` — toggle agente
-- `/clear` · `/save` · `/help` · `/quit`
+**Projetos** — `/project new|open|list|archive|tag|close` (cada projeto = repo git em `/mnt/hd/war-projects/`, contexto auto-injetado)
+
+**Sessão** — `/sync` (git pull + hot reload sem perder chat), `/sync check`, `/whisper @ag`, `/continue`, `/mode`, `/agents`, `/enable`, `/disable`, `/save`, `/clear`, `/help`, `/quit`
 
 ---
 
-## Features especiais
+## Features
 
-- **Auto-Qdrant injection**: antes de cada chamada, busca top_k=5 memórias relevantes (score ≥ 0.30) e injeta como contexto. Agentes ficam contextualizados com Insight 360 sem precisar explicar tudo.
-- **Tool calls visíveis** (Claude): vê em tempo real quando Claude usa MCP (`↳ 🤖 Claude → Bash(command=ls /tmp)` + resultado inline).
-- **Handoff explícito**: agente pode terminar com `@hand-off @gemini razão` — war-room invoca Gemini automaticamente (max 2 cascatas).
-- **Spinner vivo com cores**: status bar mostra elapsed time por agente (yellow <10s → orange <30s → red ≥30s).
-- **Auto-routing**: Claude decide quem chamar sem você precisar @mention.
+- **Auto-Qdrant injection** — top_k=5 memórias (score ≥ 0.30) injetadas como contexto antes de cada chamada
+- **Tool calls visíveis** (Claude) — MCP em tempo real, `↳ 🤖 Claude → Bash(...)` + resultado inline
+- **Handoff explícito** — `@hand-off @gemini razão` invoca o alvo automaticamente (max 2 cascatas)
+- **Auto-routing** — Claude escolhe quem chama sem @mention
+- **Modo edit** (v0.8) — agentes editam o repo local; push bloqueado por `.githooks/pre-push` (env `WAR_ROOM_AGENT_CLI`); liberar com `WAR_ROOM_ALLOW_PUSH=1`
+- **Hot reload** (v0.7) — `/sync` recarrega módulos via importlib sem fechar a sessão
+- **Resiliência** (v0.17) — retry automático em erro transient de socket + buffer 16MB no StreamReader (stream-json com tool_result grande não estoura mais)
 
 ---
 
 ## Stack
 
-- Python 3.10+, Textual TUI, asyncio, httpx, PyYAML
-- 5 CLIs em headless mode + 1 HTTP direto (OpenRouter free tier)
-- MCPs nos CLIs: `qdrant-insight` (stdio Python local) + supabase + notion (remote)
-- Memória persistente: Qdrant via webhooks n8n (`your-n8n.example.com`)
+Python 3.14 · Textual · asyncio · httpx · PyYAML · Rich
 
-## Arquitetura
+8 no fan-out (7 CLIs headless + OpenCode via OpenRouter) + Grok-Imagine (xAI) sob demanda. MCPs nos CLIs: `qdrant-insight` (stdio local) + supabase + notion + n8n.
 
 ```
 war-room/
-├── war_room/          # código Python
-│   ├── app.py         # Textual UI, comandos, workers async
-│   ├── orchestrator.py # multi-agente: dispatch, fan-out, vote, debate, plan, handoff
-│   ├── adapters.py    # invoke_subprocess + OpenRouter HTTP + streaming JSON
-│   ├── personas.py    # 6 personas + prompt templates
-│   ├── qdrant.py      # webhooks fetch_context + memoria_salvar
-│   ├── transcripts.py # auto-save MD por sessão
-│   └── config.py      # ~/.config/war-room/config.json
-├── mcp/
-│   └── qdrant-insight/ # MCP server stdio Python
-├── assets/             # ícone, etc.
-├── install.sh          # reinstala tudo do zero
-├── run.sh              # launcher
-├── requirements.txt    # deps Python
+├── war_room/
+│   ├── app.py          # Textual UI, comandos, workers async
+│   ├── orchestrator.py # dispatch, fan-out, vote, debate, plan, handoff
+│   ├── adapters.py     # invoke_subprocess + OpenRouter/xAI HTTP + streaming JSON + retry
+│   ├── personas.py     # 9 personas + prompt templates
+│   ├── qdrant.py       # fetch_context + memoria_salvar (webhooks n8n)
+│   ├── transcripts.py  # auto-save MD por sessão
+│   └── config.py
+├── mcp/qdrant-insight/ # MCP server stdio Python
+├── install.sh · run.sh · requirements.txt
 └── AGENT-ONBOARDING-INSIGHT360.md
 ```
 
@@ -119,4 +99,4 @@ war-room/
 
 ## Versão
 
-v0.3 — 27/05/2026
+**v0.17** — 28/05/2026 · resiliência de adapters (retry transient + buffer 16MB)
