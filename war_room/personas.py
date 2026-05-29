@@ -78,11 +78,15 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 "#9b59b6", "🚀",
                 ["agy", "--dangerously-skip-permissions", "-p"],
                 weight=1),
-        # Grok: v0.13 — --always-approve libera MCP write sem prompt
-        # --single = one-shot stdout, --output-format plain (default ok)
+        # Grok: v0.17 — usa grok-vibekit (@vibe-kit/grok-cli) via OpenRouter
+        # com x-ai/grok-4.3 ($1.25/M in, $2.50/M out). Grok Build TUI oficial
+        # xAI (~/.grok/bin/grok) NÃO tem modo headless simples — só TUI
+        # interativo ou agent stdio/WebSocket (JSON-RPC). Por isso usamos
+        # vibe-kit como engine no war-room. Backup: grok-vibekit é symlink
+        # pra ~/.npm-global/lib/node_modules/@vibe-kit/grok-cli/dist/index.js
         Persona("grok", "Grok", "Red Team",
                 "#dc143c", "🔴",
-                ["grok", "--always-approve", "--single"],
+                ["grok-vibekit", "-p", "-m", "x-ai/grok-4.3"],
                 weight=1),
         # OpenCode: HTTP direto OpenRouter
         Persona("opencode", "OpenCode", "Junior (OpenRouter)",
