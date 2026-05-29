@@ -78,15 +78,18 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 "#9b59b6", "🚀",
                 ["agy", "--dangerously-skip-permissions", "-p"],
                 weight=1),
-        # Grok: v0.17 — usa grok-vibekit (@vibe-kit/grok-cli) via OpenRouter
-        # com x-ai/grok-4.3 ($1.25/M in, $2.50/M out). Grok Build TUI oficial
-        # xAI (~/.grok/bin/grok) NÃO tem modo headless simples — só TUI
-        # interativo ou agent stdio/WebSocket (JSON-RPC). Por isso usamos
-        # vibe-kit como engine no war-room. Backup: grok-vibekit é symlink
-        # pra ~/.npm-global/lib/node_modules/@vibe-kit/grok-cli/dist/index.js
+        # Grok: v0.17 — CLI OFICIAL Grok Build TUI 0.2.11 (xAI, ~/.grok/bin/grok)
+        # Flag headless: -p (alias de --single). Login via grok.com OAuth
+        # (SuperGrok subscription). Modelo default grok-build. MCPs configurados:
+        # qdrant-insight + n8n-insight via `grok mcp add --command <path>`.
+        # --always-approve auto-aprova tools sem prompt; --permission-mode
+        # bypassPermissions libera filesystem/network. Backup como engine
+        # alternativo: grok-vibekit (em ~/.npm-global/bin/grok-vibekit) via
+        # OpenRouter x-ai/grok-4.3 — só usar se grok oficial cair.
         Persona("grok", "Grok", "Red Team",
                 "#dc143c", "🔴",
-                ["grok-vibekit", "-p", "-m", "x-ai/grok-4.3"],
+                ["grok", "--always-approve", "--permission-mode", "bypassPermissions",
+                 "--output-format", "plain", "-p"],
                 weight=1),
         # OpenCode: HTTP direto OpenRouter
         Persona("opencode", "OpenCode", "Junior (OpenRouter)",
