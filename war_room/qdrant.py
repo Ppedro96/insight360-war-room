@@ -1,8 +1,30 @@
-"""Cliente Qdrant via webhooks n8n da Insight 360."""
+"""Cliente Qdrant via webhooks n8n. Endpoint via env QDRANT_BASE (fallback: .env do projeto)."""
+import os
 import httpx
+from pathlib import Path
 from typing import Optional
 
-BASE = "https://your-n8n.example.com"
+_BASE_CACHE = None
+
+
+def _qdrant_base() -> str:
+    """Endpoint do n8n. Prioriza env QDRANT_BASE; se ausente, lê do .env do projeto."""
+    global _BASE_CACHE
+    if _BASE_CACHE is not None:
+        return _BASE_CACHE
+    v = os.environ.get("QDRANT_BASE", "").strip()
+    if not v:
+        try:
+            env = Path(__file__).resolve().parent.parent / ".env"
+            for line in env.read_text().splitlines():
+                s = line.strip()
+                if s.startswith("QDRANT_BASE=") and not s.startswith("#"):
+                    v = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    break
+        except Exception:
+            v = ""
+    _BASE_CACHE = v
+    return v
 
 
 async def memoria_buscar(
@@ -14,9 +36,12 @@ async def memoria_buscar(
     tags: Optional[list[str]] = None,
 ) -> dict:
     """Busca semântica na memória persistente."""
+    base = _qdrant_base()
+    if not base:
+        return {"resultados": []}
     async with httpx.AsyncClient(timeout=20) as c:
         r = await c.post(
-            f"{BASE}/webhook/memoria-buscar",
+            f"{base}/webhook/memoria-buscar",
             json={
                 "query": query,
                 "top_k": top_k,
@@ -41,9 +66,12 @@ async def memoria_salvar(
     origem: str = "war-room",
 ) -> dict:
     """Salva fato novo na memória persistente."""
+    base = _qdrant_base()
+    if not base:
+        return {}
     async with httpx.AsyncClient(timeout=20) as c:
         r = await c.post(
-            f"{BASE}/webhook/memoria-salvar",
+            f"{base}/webhook/memoria-salvar",
             json={
                 "conteudo": conteudo,
                 "projeto": projeto,
@@ -72,7 +100,7 @@ async def fetch_context(query: str, top_k: int = 5,
     if not resultados:
         return ""
 
-    lines = ["[CONTEXTO DA MEMÓRIA QDRANT — Insight 360]"]
+    lines = ["[CONTEXTO DA MEMÓRIA QDRANT]"]
     for r in resultados:
         proj = r.get("projeto", "?")
         tipo = r.get("tipo", "?")

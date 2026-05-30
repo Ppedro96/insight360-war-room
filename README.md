@@ -39,7 +39,7 @@ $EDITOR .env   # OPENROUTER_API_KEY (free em openrouter.ai/keys) + XAI_API_KEY (
 ./install.sh
 ```
 
-O `install.sh` cria venv + deps, instala o MCP `qdrant-insight`, configura os MCPs (qdrant + supabase + notion + n8n) nos CLIs, distribui o onboarding e cria atalho na área de trabalho (detecta konsole/gnome-terminal/etc). Rode com `./run.sh` ou pelo ícone.
+O `install.sh` cria venv + deps, instala o MCP `qdrant-insight`, configura os MCPs (qdrant + supabase + notion + n8n) nos CLIs e cria atalho na área de trabalho (detecta konsole/gnome-terminal/etc). Rode com `./run.sh` ou pelo ícone.
 
 ---
 
@@ -91,12 +91,11 @@ war-room/
 │   ├── transcripts.py  # auto-save MD por sessão
 │   └── config.py
 ├── mcp/qdrant-insight/ # MCP server stdio Python
-├── install.sh · run.sh · requirements.txt
-└── AGENT-ONBOARDING-INSIGHT360.md
+└── install.sh · run.sh · requirements.txt
 ```
 
 ---
 
 ## Versão
 
-**v0.17** — 28/05/2026 · resiliência de adapters (retry transient + buffer 16MB)
+**v0.20** — 30/05/2026 · pool de contexto compartilhado + sidebar de uso/limites + fix Gemini

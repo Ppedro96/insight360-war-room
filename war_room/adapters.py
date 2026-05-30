@@ -65,11 +65,11 @@ def build_handoff_prompt(persona: Persona, recent_chat: str,
 
 # Lista padrão de MCPs configurados nos CLIs (formato display)
 DEFAULT_MCP_LIST = """- qdrant-insight: memoria_buscar(query, top_k) | memoria_salvar(conteudo, projeto, tipo)
-  → use pra buscar/salvar contexto da Insight 360
+  → use pra buscar/salvar contexto compartilhado
 - supabase: list_tables | execute_sql | get_logs | list_migrations
-  → projects: your-supabase-ref (IGComment+WPP+SMS), your-supabase-ref-2 (POOL)
+  → projects: <seus-project-refs-supabase>
 - notion: notion-search | notion-fetch | notion-create-pages
-  → DB Tarefas Geral: your-notion-db-id"""
+  → DB de tarefas: <seu-notion-db-id>"""
 
 
 def build_mcp_exec_prompt(persona: Persona, recent_chat: str, sender: str,
@@ -141,8 +141,8 @@ async def invoke_openrouter(
                     headers={
                         "Authorization": f"Bearer {api_key}",
                         "Content-Type": "application/json",
-                        "HTTP-Referer": "https://example.com",
-                        "X-Title": "Insight360 War Room",
+                        "HTTP-Referer": "https://github.com/Ppedro96/insight360-war-room",
+                        "X-Title": "War Room",
                     },
                     json={
                         "model": model,
