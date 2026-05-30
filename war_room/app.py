@@ -17,6 +17,7 @@ from war_room.personas import build_personas
 from war_room.orchestrator import Orchestrator, ChatMessage, parse_handoffs
 from war_room.transcripts import Transcript
 from war_room.qdrant import fetch_context
+from war_room.limits import claude_limits, estimated_usage
 
 
 SLASH_HELP = """\
@@ -48,6 +49,9 @@ SLASH_HELP = """\
   [cyan]/enable nome[/cyan]
   [cyan]/disable nome[/cyan]
   [cyan]/clear[/cyan]               → limpa tela (histórico mantido)
+  [cyan]/pool[/cyan]                → mostra a pool de contexto (ações + msgs da sessão)
+  [cyan]/cost[/cyan]                → custo/tokens da sessão e total
+  [cyan]/limits[/cyan]              → mostra/oculta o box de uso (Claude real + outros estimados)
   [cyan]/save[/cyan]                → força save de transcript
   [cyan]/help[/cyan]
   [cyan]/quit[/cyan]
@@ -56,7 +60,7 @@ SLASH_HELP = """\
 
 SLASH_COMMANDS = ["help","mode","agents","enable","disable","clear","save","vote",
                   "debate3","plan","exec","exec-mcp","jobs","cancel","whisper",
-                  "runoff","continue","skill","sync","project","quit"]
+                  "runoff","continue","skill","sync","project","pool","cost","limits","quit"]
 
 
 def read_clipboard() -> str:
@@ -207,7 +211,7 @@ class WarRoomApp(App):
     Header { background: $panel; color: $primary; text-style: bold; }
     Footer { background: $panel; color: $text-muted; }
     #chat { height: 1fr; border: round $secondary; padding: 1 2; background: $background; }
-    #status { height: 1; background: $panel; color: $accent; padding: 0 1; text-style: bold; }
+    #limits { dock: right; width: auto; max-width: 24; height: 1fr; background: $panel; color: $foreground; padding: 0 1; border: round $secondary; }
     #bottombar { dock: bottom; height: auto; margin: 0 2 1 2; background: $surface; border: round $primary; padding: 0 1; }
     #hint { height: 1; padding: 0 1; color: $text-muted; }
     #inputrow { height: auto; }
@@ -249,7 +253,6 @@ class WarRoomApp(App):
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         yield RichLog(id="chat", wrap=True, markup=True, highlight=False)
-        yield Static(self._status_text(), id="status")
         yield Vertical(
             Static("", id="hint"),
             Horizontal(
@@ -260,6 +263,9 @@ class WarRoomApp(App):
             id="bottombar",
         )
         yield Footer()
+        # Sidebar de uso/limites — dock à direita, resolvida por último pra
+        # header/footer ficarem com largura total e a barra ocupar só o miolo.
+        yield Static("", id="limits")
 
     def on_mount(self) -> None:
         self.register_theme(INSIGHT_THEME)
@@ -271,6 +277,13 @@ class WarRoomApp(App):
         self.query_one(Composer).focus()
         # Timer pra spinner ao vivo (refresh elapsed time a cada 0.5s)
         self.set_interval(0.5, self._refresh_status)
+        # Box de limites/uso (topo): Claude real (header) + outros estimados (store)
+        self._claude_limits_cache = None
+        self._limits_visible = True
+        self._render_limits()
+        self.run_worker(self._fetch_limits_worker, thread=True)
+        self.set_interval(900, lambda: self.run_worker(self._fetch_limits_worker, thread=True))
+        # _render_limits roda junto do _refresh_status (0.5s) — estado ao vivo
         # Carrega jobs persistidos (running -> marca como interrupted)
         self._load_jobs()
         interrupted = sum(1 for j in self.jobs.values() if j["status"] == "interrupted")
@@ -279,6 +292,115 @@ class WarRoomApp(App):
         # Recupera jobs persistidos (TTL 24h)
         
 
+
+    # ===== LIMITES / USO (box do topo) =====
+
+    @staticmethod
+    def _usage_bar(frac, width=8):
+        """Barra unicode colorida por nível (verde<50%, amarelo<80%, vermelho)."""
+        frac = max(0.0, min(1.0, frac or 0.0))
+        filled = int(round(frac * width))
+        color = "green3" if frac < 0.5 else ("yellow" if frac < 0.8 else "red")
+        return (f"[{color}]" + "█" * filled + "[/]"
+                + "[grey37]" + "░" * (width - filled) + "[/]")
+
+    def _fetch_limits_worker(self):
+        """Roda em thread (httpx bloqueia). Busca limites reais do Claude e re-renderiza."""
+        try:
+            self._claude_limits_cache = claude_limits(force=True)
+        except Exception:
+            pass
+        try:
+            self.call_from_thread(self._render_limits)
+        except Exception:
+            pass
+
+    def _render_limits(self):
+        """Monta o box: linha do Claude (real) + linha dos outros (estimado via store)."""
+        try:
+            st = self.query_one("#limits", Static)
+        except Exception:
+            return
+        if not getattr(self, "_limits_visible", True):
+            st.display = False
+            return
+        st.display = True
+
+        lines = []
+        # --- Claude: janelas reais (header anthropic-ratelimit-unified-*) ---
+        cl = getattr(self, "_claude_limits_cache", None)
+        if cl and (cl.get("h5") is not None or cl.get("d7") is not None):
+            h5 = cl.get("h5") or 0.0
+            d7 = cl.get("d7") or 0.0
+            plan = (cl.get("plan") or "").capitalize()
+            lines.append(f"[b]Claude[/] [dim]{plan}[/]")
+            lines.append(f"5h {self._usage_bar(h5, 4)} {h5 * 100:.0f}% [dim]{cl.get('h5_reset') or ''}[/]")
+            lines.append(f"7d {self._usage_bar(d7, 4)} {d7 * 100:.0f}% [dim]{cl.get('d7_reset') or ''}[/]")
+        else:
+            lines.append("[b]Claude[/]")
+            lines.append("[dim]carregando…[/]")
+
+        # --- Outros: estimado por invocações no store (cascata vertical) ---
+        now_ = time.time()
+        if not hasattr(self, "_usage_cache") or now_ - getattr(self, "_usage_cache_ts", 0) > 5:
+            self._usage_cache = estimated_usage(getattr(self.orch, "store", None))
+            self._usage_cache_ts = now_
+        est = self._usage_cache
+        try:
+            enabled = {p.key for p in self.orch.enabled()}
+        except Exception:
+            enabled = set(est.keys())
+        others = []
+        for ag in ("codex", "gemini", "antigravity", "grok", "opencode", "cursor", "copilot"):
+            if ag not in enabled or ag not in est:
+                continue
+            d = est[ag]
+            name = self.orch.personas[ag].name if ag in self.orch.personas else ag
+            nm = name[:8].ljust(8)
+            others.append(f"[dim]{nm}[/] {self._usage_bar(d['frac'], 4)} {d['frac'] * 100:.0f}%")
+        if others:
+            lines.append("")
+            lines.append("[grey37]─ estim ─[/]")
+            lines.extend(others)
+
+        # --- estado ao vivo: quem está pensando agora (reusa pending) ---
+        lines.append("")
+        lines.append("[grey37]─ estado ─[/]")
+        if self.pending:
+            nowp = time.time()
+            sp = self._spinner_char()
+            for key in sorted(self.pending):
+                started = self.pending_started_at.get(key, nowp)
+                el = nowp - started
+                color = "yellow" if el < 10 else ("#ff8c00" if el < 30 else "red")
+                p = self.orch.personas.get(key)
+                nm = (p.name if p else key)[:8]
+                lines.append(f"[{color}]{sp} {nm} {el:.0f}s[/]")
+        else:
+            lines.append("[green]idle[/]")
+
+        # --- sessão: info que estava na barra de status removida ---
+        lines.append("")
+        lines.append("[grey37]─ sessão ─[/]")
+        lines.append(f"[dim]modo[/] {self.cfg.mode}")
+        lines.append(f"[dim]msgs[/] {len(self.orch.history)}")
+        running = sum(1 for j in self.jobs.values() if j.get("status") == "running")
+        if running:
+            lines.append(f"[yellow]jobs {running}[/]")
+        try:
+            store = getattr(self.orch, "store", None)
+            cost = store.total_cost(self.orch.session_id)["cost_usd"] if store else 0.0
+            if cost and cost > 0:
+                lines.append(f"[dim]custo[/] ${cost:.4f}")
+        except Exception:
+            pass
+
+        st.update("\n".join(lines))
+        try:
+            st.border_title = "Uso"
+            st.border_subtitle = "↻15m /limits"
+        except Exception:
+            pass
 
     # ===== SPLASH (fastfetch-style: logo + info compacta) =====
 
@@ -302,7 +424,7 @@ class WarRoomApp(App):
         colors = ["#8b5cf6", "#a974ff", "#c06ae8", "#d76bd0", "#e879c7", "#f0abfc"]
 
         # Info compacta direita do logo
-        version = "v0.17"
+        version = "v0.20"
         try:
             import subprocess as _sp
             commit = _sp.check_output(
@@ -389,7 +511,7 @@ class WarRoomApp(App):
                 f"{spinner} pensando: " + " │ ".join(parts))
 
     def _refresh_status(self) -> None:
-        self.query_one("#status", Static).update(self._status_text())
+        self._render_limits()
 
     def _mark_pending(self, key: str) -> None:
         self.pending.add(key)
@@ -492,6 +614,16 @@ class WarRoomApp(App):
                     f"[dim]{args_str}[/]"
                     f"[dim italic])[/]"
                 )
+                try:
+                    store = getattr(self.orch, "store", None)
+                    if store:
+                        _atype = ("mcp_write" if tool_name.startswith("mcp__")
+                                  else "file_edit" if tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit")
+                                  else "cmd" if tool_name == "Bash" else "tool")
+                        store.log_action(self.orch.session_id, agent_key,
+                                         _atype, target=tool_name, summary=args_str)
+                except Exception:
+                    pass
             elif event_type == "tool_result":
                 summary = data.get("summary", "")
                 if summary:
@@ -798,6 +930,45 @@ class WarRoomApp(App):
             self._write_system(f"modo agora: {arg}")
         elif cmd == "save":
             self._write_system(f"transcript em: {self.transcript.path}")
+        elif cmd == "pool":
+            store = getattr(self.orch, "store", None)
+            log = self.query_one("#chat", RichLog)
+            if not store:
+                self._write_system("store/pool indisponível nesta sessão.")
+                return
+            acts = store.recent_actions(self.orch.session_id, limit=20)
+            msgs = store.recent_messages(self.orch.session_id, token_budget=4000)
+            log.write(f"[b]🗂  Pool de contexto[/] [dim](sessão {self.orch.session_id})[/]")
+            if acts:
+                log.write("[b]ações recentes da equipe:[/]")
+                for ts, agent, typ, target, summary in acts:
+                    hm = datetime.fromtimestamp(ts).strftime("%H:%M")
+                    tgt = f" {target}" if target else ""
+                    sm = f" — {summary}" if summary else ""
+                    log.write(f"  [dim]{hm}[/] {agent} · {typ}{tgt}{sm}")
+            else:
+                log.write("  [dim](nenhuma ação write registrada ainda)[/]")
+            log.write(f"[dim]{len(msgs)} mensagens no contexto recente[/]")
+        elif cmd == "cost":
+            store = getattr(self.orch, "store", None)
+            if not store:
+                self._write_system("store/cost indisponível nesta sessão.")
+                return
+            sess = store.total_cost(self.orch.session_id)
+            allt = store.total_cost()
+            self._write_system(
+                f"💰 custo — sessão: ${sess['cost_usd']:.4f} / {sess['tokens']} tok  ·  "
+                f"total: ${allt['cost_usd']:.4f} / {allt['tokens']} tok  "
+                f"[dim](tokens/custo populam quando capturarmos usage dos CLIs)[/]"
+            )
+        elif cmd == "limits":
+            self._limits_visible = not getattr(self, "_limits_visible", True)
+            self._render_limits()
+            self._write_system(
+                f"box de uso {'visível' if self._limits_visible else 'oculto'}."
+            )
+            if self._limits_visible:
+                self.run_worker(self._fetch_limits_worker, thread=True)
         elif cmd == "vote":
             if not arg:
                 self._write_system("uso: /vote <proposta>")

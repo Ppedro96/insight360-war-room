@@ -11,6 +11,7 @@ from war_room.adapters import (
     build_mcp_exec_prompt,
 )
 from war_room.qdrant import fetch_context, memoria_salvar
+from war_room.store import WarRoomStore
 from war_room.personas import ROUTING_PROMPT, PLAN_PROMPT
 
 
@@ -102,6 +103,11 @@ class Orchestrator:
         self.personas = {p.key: p for p in personas}
         self.history: list[ChatMessage] = []
         self.sem = asyncio.Semaphore(semaphore)
+        self.session_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+        try:
+            self.store = WarRoomStore()
+        except Exception:
+            self.store = None
 
     def enabled(self) -> list[Persona]:
         """Todas as personas habilitadas, incluindo manual_only.
@@ -115,6 +121,24 @@ class Orchestrator:
 
     def post(self, msg: ChatMessage) -> None:
         self.history.append(msg)
+        if getattr(self, "store", None):
+            self.store.log_message(
+                self.session_id, msg.sender, msg.text or "",
+                kind=getattr(msg, "kind", "chat"), duration=msg.duration,
+            )
+
+    def build_context(self) -> str:
+        """Contexto injetado nos agentes: pool de ações da equipe + chat por
+        token-budget. Fallback pro history in-memory se o store falhar."""
+        store = getattr(self, "store", None)
+        if store:
+            try:
+                ctx = store.build_context(self.session_id)
+                if ctx:
+                    return ctx
+            except Exception:
+                pass
+        return build_recent_chat(self.history)
 
     async def dispatch(
         self,
@@ -137,7 +161,7 @@ class Orchestrator:
                        on_event=None) -> ChatMessage:
         p = self.personas[key]
         async with self.sem:
-            recent = build_recent_chat(self.history)
+            recent = self.build_context()
             prompt = build_prompt(p, recent, sender, message, qdrant_context)
             text, dur, err = await invoke_agent(p, prompt, on_event=on_event)
             return ChatMessage(
@@ -165,7 +189,7 @@ class Orchestrator:
         """Pergunta ao agente se quer responder. Resposta '/skip' indica não-resposta."""
         p = self.personas[key]
         async with self.sem:
-            recent = build_recent_chat(self.history)
+            recent = self.build_context()
             prompt = build_freeforall_prompt(p, recent, sender, message, qdrant_context)
             text, dur, err = await invoke_agent(p, prompt)
             return ChatMessage(
@@ -378,7 +402,7 @@ class Orchestrator:
         target = self.personas[target_key]
         from_name = self.personas[from_agent_key].name if from_agent_key in self.personas else from_agent_key
         async with self.sem:
-            recent = build_recent_chat(self.history)
+            recent = self.build_context()
             prompt = build_handoff_prompt(
                 target, recent, original_message,
                 from_name, handoff_reason, qdrant_context,
@@ -399,7 +423,7 @@ class Orchestrator:
         Usa persona.cmd_mcp_exec quando disponível pra auto-aprovar tool calls."""
         p = self.personas[key]
         async with self.sem:
-            recent = build_recent_chat(self.history)
+            recent = self.build_context()
             prompt = build_mcp_exec_prompt(p, recent, sender, message, qdrant_context)
             text, dur, err = await invoke_agent(p, prompt, on_event=on_event, mcp_exec=True)
             return ChatMessage(
@@ -411,7 +435,7 @@ class Orchestrator:
     async def vote_one(self, key: str, proposta: str) -> ChatMessage:
         p = self.personas[key]
         async with self.sem:
-            recent = build_recent_chat(self.history)
+            recent = self.build_context()
             prompt = build_vote_prompt(p, proposta, recent)
             text, dur, err = await invoke_agent(p, prompt)
             return ChatMessage(

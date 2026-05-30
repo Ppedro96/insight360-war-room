@@ -59,15 +59,21 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 cmd_mcp_exec=["codex", "exec",
                               "--skip-git-repo-check",
                               "--dangerously-bypass-approvals-and-sandbox"]),
-        # Gemini: --approval-mode plan = read-only mode
+        # Gemini: --approval-mode plan = read-only (Code Reader NÃO edita no fluxo normal).
+        # 30/05: revertido de yolo->plan. yolo reabria modo-agente + auto-discovery
+        # do repo (cwd=REPO_CWD) e o Code Reader varria a codebase a cada call (~245s,
+        # regressão do fix de perf que tinha derrubado pra ~16s). plan mantém leitura
+        # read-only sem roundtrips de ação. low_quota tira do freeforall spray
+        # (continua em @mention/@all/vote/debate). cmd_mcp_exec fica em yolo: quando
+        # Pedro FORÇA via /exec-mcp @gemini, aí ação deliberada é o esperado.
         Persona("gemini", "Gemini", "Code Reader (1M ctx)",
                 "#ff8c00", "📖",
-                # v0.8: modo edit por default — --approval-mode=yolo ativo
                 ["gemini",
-                 "--approval-mode", "yolo",
+                 "--approval-mode", "plan",
                  "--skip-trust",
                  "-p"],
                 weight=3,
+                low_quota=True,
                 cmd_mcp_exec=["gemini",
                               "--approval-mode", "yolo",
                               "--skip-trust",
