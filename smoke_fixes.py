@@ -1,4 +1,4 @@
-"""Smoke test: valida fixes Gemini/Codex + parsing vote."""
+"""Smoke test: valida fixes Antigravity/Codex + parsing vote."""
 import asyncio, os
 from war_room.config import Config
 from war_room.personas import build_personas
@@ -14,8 +14,8 @@ async def test_speed():
     print(f"sandbox cwd: {SANDBOX_CWD}")
     print()
 
-    # Testa só os 2 que estavam lentos: Gemini e Codex
-    targets = [p for p in personas if p.key in ("gemini", "codex")]
+    # Testa só os 2 que estavam lentos: Antigravity e Codex
+    targets = [p for p in personas if p.key in ("antigravity", "codex")]
     for p in targets:
         print(f"⏱  {p.name} ({' '.join(p.cmd)})…", flush=True)
         text, dur, err = await invoke_agent(

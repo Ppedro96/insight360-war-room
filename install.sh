@@ -34,13 +34,12 @@ section "2. CLIs IA (instale manualmente se faltar — exigem OAuth)"
 declare -A CLIS=(
   [claude]="Claude Code — https://docs.anthropic.com/en/docs/claude-code"
   [codex]="Codex CLI"
-  [gemini]="Gemini CLI"
   [agy]="Antigravity CLI"
   [grok]="Grok CLI"
   [opencode]="OpenCode (opcional — usamos via OpenRouter HTTP)"
 )
 MISSING=()
-for cli in claude codex gemini agy grok opencode; do
+for cli in claude codex agy grok opencode; do
   if command -v "$cli" >/dev/null 2>&1; then
     say "$C_OK $cli"
   else
@@ -139,7 +138,7 @@ else:
 PYEOF
 fi
 
-# Gemini settings.json
+# Gemini/Antigravity settings.json (agy herda MCP daqui)
 python3 - <<PYEOF
 import json, os
 from pathlib import Path
@@ -261,7 +260,7 @@ if [ ! -f "$CFG" ]; then
   "mode": "mention",
   "openrouter_key": "$OR_KEY",
   "openrouter_model": "openai/gpt-oss-120b:free",
-  "enabled_agents": ["claude", "codex", "gemini", "antigravity", "grok", "opencode", "cursor", "copilot"],
+  "enabled_agents": ["claude", "codex", "antigravity", "grok", "opencode", "cursor", "copilot"],
   "semaphore": 3,
   "auto_qdrant_search": true,
   "auto_qdrant_save": true,
@@ -322,7 +321,6 @@ Próximos passos manuais:
   1. Auth dos CLIs (cada um abre OAuth no browser):
        claude        # primeira execução autentica
        codex login
-       gemini auth
        agy login
        grok login
   2. MCPs remotos opcionais (supabase, notion) — não automatizei porque

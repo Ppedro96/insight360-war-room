@@ -22,7 +22,7 @@ from war_room.limits import claude_limits, estimated_usage
 
 SLASH_HELP = """\
 [b]Comandos:[/b]
-  [cyan]@nome msg[/cyan]            → fala com agente (claude, codex, gemini, antigravity, grok, opencode)
+  [cyan]@nome msg[/cyan]            → fala com agente (claude, codex, antigravity, grok, opencode)
   [cyan]@all msg[/cyan]             → todos respondem em paralelo
   [cyan]/vote <proposta>[/cyan]     → votação SIM/NÃO com todos
   [cyan]/debate <topico>[/cyan]     → 2 rodadas de debate + síntese final do Claude
@@ -351,7 +351,7 @@ class WarRoomApp(App):
         except Exception:
             enabled = set(est.keys())
         others = []
-        for ag in ("codex", "gemini", "antigravity", "grok", "opencode", "cursor", "copilot"):
+        for ag in ("codex", "antigravity", "grok", "opencode", "cursor", "copilot"):
             if ag not in enabled or ag not in est:
                 continue
             d = est[ag]
@@ -424,7 +424,7 @@ class WarRoomApp(App):
         colors = ["#8b5cf6", "#a974ff", "#c06ae8", "#d76bd0", "#e879c7", "#f0abfc"]
 
         # Info compacta direita do logo
-        version = "v0.20"
+        version = "v0.22"
         try:
             import subprocess as _sp
             commit = _sp.check_output(

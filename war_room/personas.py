@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 import os
 from typing import Optional
 
+from .modelos import aplicar, OPENROUTER
+
 
 @dataclass
 class Persona:
@@ -18,6 +20,7 @@ class Persona:
     weight: int = 1
     adapter: str = "subprocess"
     openrouter_model: Optional[str] = None
+    ollama_model: Optional[str] = None
     stream_tools: bool = False  # Se True, usa --output-format=stream-json (só Claude por enquanto)
     cmd_streaming: Optional[list[str]] = None  # cmd alternativo pra modo streaming
     cmd_mcp_exec: Optional[list[str]] = None  # cmd com auto-approve pra /exec-mcp (executa tool calls)
@@ -27,8 +30,8 @@ class Persona:
 
 
 def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
-    or_model = openrouter_model or "openai/gpt-oss-120b:free"
-    return [
+    or_model = openrouter_model or OPENROUTER[0]
+    return aplicar([
         # Claude: -p text, sem auto-explore (passamos cwd vazio)
         Persona("claude", "Claude", "Tech Lead",
                 "#5b9bd5", "🤖",
@@ -43,6 +46,13 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 cmd_mcp_exec_streaming=["claude", "-p",
                                          "--output-format", "stream-json", "--verbose",
                                          "--permission-mode", "bypassPermissions"]),
+        # Fable: encerrador de impasse (Pedro, 15/12/2026). Entra sozinho quando a roda trava depois da réplica
+        # (conversa.desempate), decide e devolve pra roda. manual_only = fora do @all, do roteador e da passagem de bola.
+        Persona("fable", "Fable", "Encerrador de impasse",
+                "#c084fc", "🧠",
+                ["claude", "-p", "--output-format", "text", "--permission-mode", "bypassPermissions"],
+                weight=1,
+                manual_only=True),
         # Codex: --sandbox read-only impede write/exploration
         Persona("codex", "Codex", "Senior Dev",
                 "#10a37f", "💻",
@@ -59,31 +69,16 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 cmd_mcp_exec=["codex", "exec",
                               "--skip-git-repo-check",
                               "--dangerously-bypass-approvals-and-sandbox"]),
-        # Gemini: --approval-mode plan = read-only (Code Reader NÃO edita no fluxo normal).
-        # 30/05: revertido de yolo->plan. yolo reabria modo-agente + auto-discovery
-        # do repo (cwd=REPO_CWD) e o Code Reader varria a codebase a cada call (~245s,
-        # regressão do fix de perf que tinha derrubado pra ~16s). plan mantém leitura
-        # read-only sem roundtrips de ação. low_quota tira do freeforall spray
-        # (continua em @mention/@all/vote/debate). cmd_mcp_exec fica em yolo: quando
-        # Pedro FORÇA via /exec-mcp @gemini, aí ação deliberada é o esperado.
-        Persona("gemini", "Gemini", "Code Reader (1M ctx)",
-                "#ff8c00", "📖",
-                ["gemini",
-                 "--approval-mode", "plan",
-                 "--skip-trust",
-                 "-p"],
-                weight=3,
-                low_quota=True,
-                cmd_mcp_exec=["gemini",
-                              "--approval-mode", "yolo",
-                              "--skip-trust",
-                              "-p"]),
         # Antigravity: v0.13 — --dangerously-skip-permissions libera MCP write
         # (herda MCP servers do ~/.gemini/antigravity-cli/settings.json)
-        Persona("antigravity", "Antigravity", "Async Worker",
+        # v0.21 (29/08/2026): Gemini CLI REMOVIDO do roster. Antigravity herda o role
+        # de Code Reader (mesma família Gemini 3 / 1M ctx, mas com harness multi-agent
+        # e OAuth próprio) além das tarefas async. weight 1 -> 3 pra ocupar o peso do gemini.
+        Persona("antigravity", "Antigravity", "Code Reader (1M ctx) / Async",
                 "#9b59b6", "🚀",
                 ["agy", "--dangerously-skip-permissions", "-p"],
-                weight=1),
+                weight=3),
+        # Login caiu uma vez (dez/2026). Relogar: ~/.grok/bin/grok login --device-auth (aprovar no navegador).
         # Grok: v0.17 — CLI OFICIAL Grok Build TUI 0.2.11 (xAI, ~/.grok/bin/grok)
         # Flag headless: -p (alias de --single). Login via grok.com OAuth
         # (SuperGrok subscription). Modelo default grok-build. MCPs configurados:
@@ -97,13 +92,6 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 ["grok", "--always-approve", "--permission-mode", "bypassPermissions",
                  "--output-format", "plain", "-p"],
                 weight=1),
-        # OpenCode: HTTP direto OpenRouter
-        Persona("opencode", "OpenCode", "Junior (OpenRouter)",
-                "#95a5a6", "💰",
-                [],
-                weight=1,
-                adapter="openrouter",
-                openrouter_model=or_model),
         # Cursor: cursor-agent print mode. Free plan = SÓ modelo "auto"
         # (named models bloqueados no free). -f/--force auto-aprova comandos,
         # --approve-mcps auto-aprova MCP (~/.cursor/mcp.json, só em headless).
@@ -125,6 +113,26 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 weight=2,
                 low_quota=True,
                 cmd_mcp_exec=["copilot", "--allow-all", "--no-ask-user", "-s", "-p"]),
+        # OpenCode: HTTP direto OpenRouter, sem ferramenta, arquivo nem Qdrant. Função única (Pedro, 15/12/2026):
+        # texto mecânico que já vem na mensagem, sozinho. Fora do @all, da réplica e da passagem de bola.
+        Persona("opencode", "OpenCode", "Texto mecânico (OpenRouter)",
+                "#95a5a6", "💰",
+                [],
+                weight=1,
+                adapter="openrouter",
+                manual_only=True,
+                openrouter_model=or_model),
+        # Ollama local: opt-in por /enable local e sempre fora de fan-out automático.
+        # qwen3:14b usa GPU por chamada e descarrega imediatamente; o 30b é
+        # forçado a CPU no adapter para preservar as GPUs.
+        Persona("local", "Local", "Local LLM (Ollama)",
+                "#84cc16", "🖥️",
+                [],
+                timeout=900,
+                enabled=False,
+                adapter="ollama",
+                ollama_model="qwen3:14b",
+                manual_only=True),
         # Grok-Imagine: HTTP API xAI grok-2-image (gera PNG)
         # enabled=False se XAI_API_KEY não estiver no env
         # manual_only=True: NÃO entra em @all/vote/debate — só @grok-imagine direto ou HANDOFF do Claude
@@ -136,7 +144,7 @@ def build_personas(openrouter_model: Optional[str] = None) -> list[Persona]:
                 openrouter_model="grok-2-image-1212",
                 enabled=bool(os.environ.get("XAI_API_KEY")),
                 manual_only=True),
-    ]
+    ])
 
 
 SYSTEM_PROMPT_TEMPLATE = """Você é {name}, {role} no War Room da Insight 360.
@@ -151,13 +159,20 @@ Regras do grupo:
 - Se a tarefa NÃO é seu forte, em vez de responder mal, faça HANDOFF na linha final:
   `@hand-off @codex motivo curto` (ou outro agente). Pode listar múltiplos handoffs.
   O sistema invoca o agente alvo automaticamente.
-- NÃO leia/explore arquivos a menos que explicitamente pedido. Responda baseado no contexto.
+- NÃO leia/explore arquivos nem rode comandos a menos que explicitamente pedido. Responda baseado no contexto e na memória.
 - Use o CONTEXTO DA MEMÓRIA abaixo como fonte de verdade sobre Insight 360.
+- Antes de recomendar, confira o que já existe/está hospedado e como o Pedro usa hoje; não sugira duplicado.
+- Se o contexto não bastar — principalmente antes de afirmar que algo NÃO existe, não está hospedado ou não é
+  usado — busque na memória com a ferramenta memoria_buscar (MCP qdrant-insight), no máximo 3 buscas. Só leitura:
+  não salve memória.
+- Se você não tiver essa ferramenta, não afirme a ausência: termine com uma linha `@memoria <o que buscar>`
+  (no máximo 2 linhas assim) e o sistema traz o resultado pra você revisar a resposta.
 
 Personas disponíveis pra HANDOFF (use só quando a tarefa pede a expertise dela):
-- @claude (Tech Lead, reasoning/arquitetura), @codex (patches surgical), @gemini (1M ctx, audit), 
-  @antigravity (async longa), @grok (red team, devil's advocate), @opencode (grunt work),
+- @claude (Tech Lead, reasoning/arquitetura), @codex (patches surgical),
+  @antigravity (Code Reader 1M ctx: audit/deps + async longa), @grok (red team, devil's advocate),
   @cursor (cirurgia de código multi-arquivo), @copilot (git/GitHub nativo)
+- @local (Ollama sob demanda) — habilite com `/enable local`; use `model=qwen3:30b-a3b` para forçar o 30B à CPU. Nunca entra no fan-out automático.
 - @grok-imagine (Image Generator xAI) — **NÃO entra em fan-out**. Use HANDOFF quando precisar 
   de mockup visual, design de UI/app, ilustração ou diagrama de site. Ex: `@hand-off @grok-imagine 
   gerar mockup dashboard SaaS com glassmorphism dark theme`. Só Claude (tech lead) deve delegar 
@@ -245,11 +260,12 @@ Sua tarefa: ler a mensagem do Pedro e decidir QUAIS agentes do time são os mais
 
 Agentes disponíveis:
 - claude (Tech Lead): síntese, arquitetura, reasoning complexo, decisões de direção
-- codex (Senior Dev): código surgical, patches, testes, SWE-bench
-- gemini (Code Reader 1M): audit de código, ler codebase inteira, mapear deps
-- antigravity (Async Worker): tarefas long-running em background
-- grok (Red Team): devil's advocate, encontrar bugs, viés diferente
-- opencode (Junior): boilerplate, rename, refactor mecânico, grunt work
+- codex (Senior Dev): implementação, debug, patches, testes
+- antigravity (Code Reader 1M / Async): audit de código, ler codebase ou documento enorme, mapear deps, tarefas longas
+- grok (Red Team): devil's advocate, segurança, riscos, encontrar furos, viés diferente
+- cursor (Code Surgeon): revisão de código, refactor multi-arquivo, fix localizado
+- copilot (GitHub Native): git, GitHub, PRs, issues, CI, revisão de código idiomático
+- opencode (Texto mecânico): SÓ pra resumir, traduzir, classificar ou reformatar texto que já veio INTEIRO na mensagem. Não tem memória, arquivo nem ferramenta. Sempre sozinho; nunca pra código, opinião ou decisão
 
 {qdrant_context}
 
@@ -260,19 +276,19 @@ Responda EXATAMENTE neste formato (uma única linha):
 ROUTE: agente1[,agente2[,agente3]]
 REASON: motivo curto em 1 frase
 
-Use no MÁXIMO 3 agentes. Se for pergunta clara de código → codex. Se for audit → gemini. Se for arquitetura → claude. Se múltiplos fazem sentido, liste em ordem de prioridade.
+Use no MÁXIMO 3 agentes. Implementação/debug → codex. Revisão de código → cursor (e copilot se envolver git/GitHub). Audit ou material enorme → antigravity. Risco/segurança → grok. Arquitetura/decisão → claude. Pergunta simples → só 1 agente. Se múltiplos fazem sentido, liste em ordem de prioridade.
 Não responda a pergunta — só roteie."""
 
 
 PLAN_PROMPT = """Você é Claude (Tech Lead) montando um PLANO DE EXECUÇÃO para a equipe.
 
 Time disponível:
-- claude (Tech Lead): síntese, reasoning, arquitetura
-- codex (Senior Dev): patches surgical, código de produção, testes
-- gemini (Code Reader 1M): audit, ler codebase inteira, mapear deps
-- antigravity (Async Worker): tarefas longas em background
-- grok (Red Team): devil's advocate, segurança, edge cases
-- opencode (Junior): boilerplate, refactor mecânico, grunt work
+- claude (Tech Lead): síntese, arquitetura, reasoning complexo, decisões de direção
+- codex (Senior Dev): implementação, debug, patches, testes
+- antigravity (Code Reader 1M / Async): audit de código, ler codebase ou documento enorme, mapear deps, tarefas longas
+- grok (Red Team): devil's advocate, segurança, riscos, encontrar furos, viés diferente
+- cursor (Code Surgeon): revisão de código, refactor multi-arquivo, fix localizado
+- copilot (GitHub Native): git, GitHub, PRs, issues, CI, revisão de código idiomático
 
 {qdrant_context}
 
@@ -359,12 +375,13 @@ Sua resposta (em português, como {name}) — APÓS executar as chamadas MCP nec
 
 PERSONA_TRAITS = {
     "claude": "Sintetiza, decide direção, prioriza. Boa em reasoning complexo e arquitetura. Tech lead — pode delegar geração de imagem pra @grok-imagine via HANDOFF quando precisar de mockup/visual/diagrama de app/site.",
-    "codex": "Code surgical, patches minimal, escreve testes. GPT-5.5 forte em SWE-bench.",
-    "gemini": "Engole codebase inteiro (1M tokens). Faz audit, mapeia dependências, lê tudo.",
-    "antigravity": "Tarefas async longas em background. Multi-agent harness do Google.",
+    "fable": "Encerrador de impasse. Entra só quando as outras IAs travam ou não resolvem: decide por evidência, diz o motivo e devolve o trabalho pra roda. Não fica em cima do muro.",
+    "codex": "Code surgical, patches minimal, escreve testes. Forte em implementação e debug.",
+    "antigravity": "Engole codebase inteiro (1M tokens): audit, mapeia dependências, lê tudo. Também roda tarefas async longas em background (harness multi-agent do Google).",
     "grok": "Red team / devil's advocate. Questiona, encontra bugs, viés diferente.",
-    "opencode": "Grunt work barato via OpenRouter. Boilerplate, rename, refactor mecânico.",
+    "opencode": "Só texto mecânico que já vem na mensagem: resumir, traduzir, classificar, reformatar. Entrega direto o resultado, sem comentário.",
     "cursor": "Cirurgião de código. Edita multi-arquivo com contexto de repo e roda comandos. Forte em refactor preciso e fix localizado num codebase real.",
     "copilot": "Nativo do GitHub (GitHub MCP embutido). Conhece repo/issues/PRs, bom em tarefas ligadas a git/GitHub e código idiomático.",
+    "local": "LLM local via Ollama, sob demanda e fora do fan-out. Default qwen3:14b na GPU; qwen3:30b-a3b roda somente em CPU.",
     "grok-imagine": "Gera imagens via xAI grok-2-image. Aceita prompt visual e retorna PNG salvo em ~/insight360/war-room/output/.",
 }

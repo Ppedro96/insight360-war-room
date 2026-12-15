@@ -29,3 +29,7 @@ Thumbs.db
 
 # Subagentes podem criar config local do Grok no cwd
 .grok/
+
+# Cópias de segurança feitas na mão antes de editar
+*.bak-*
+*.before-*

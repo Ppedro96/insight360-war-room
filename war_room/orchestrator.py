@@ -1,7 +1,9 @@
 """Orchestrator: parse @mentions, dispatch fan-out, vote, debate."""
 import asyncio
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+from .modelos import ROTEADOR
 from datetime import datetime
 from typing import Optional
 from war_room.personas import Persona
@@ -37,6 +39,16 @@ VOTE_RE = re.compile(
     r"^\s*(SIM|NÃO|NAO|YES|NO)\s*[—\-:]",
     re.IGNORECASE,
 )
+LOCAL_MODEL_RE = re.compile(
+    r"(?:^|\s)(?:model|modelo)\s*=\s*([\w./:-]+)",
+    re.IGNORECASE,
+)
+
+
+def parse_local_model(text: str) -> Optional[str]:
+    """Extrai o modelo opcional de uma chamada local (`model=<nome>`)."""
+    match = LOCAL_MODEL_RE.search(text or "")
+    return match.group(1) if match else None
 
 
 def parse_mentions(text: str, personas: list[Persona]) -> list[str]:
@@ -163,7 +175,9 @@ class Orchestrator:
         async with self.sem:
             recent = self.build_context()
             prompt = build_prompt(p, recent, sender, message, qdrant_context)
-            text, dur, err = await invoke_agent(p, prompt, on_event=on_event)
+            model = parse_local_model(message) if p.adapter == "ollama" else None
+            text, dur, err = await invoke_agent(
+                p, prompt, on_event=on_event, model=model)
             return ChatMessage(
                 sender=p.key, text=text or "", duration=dur, error=err,
             )
@@ -263,20 +277,25 @@ class Orchestrator:
             message=message,
         )
         async with self.sem:
-            text, dur, err = await invoke_agent(self.personas["claude"], prompt)
+            text, dur, err = await invoke_agent(
+                replace(self.personas["claude"], cmd=ROTEADOR, timeout=120), prompt)
         if err or not text:
             # Fallback: Claude direto
             return (["claude"], f"erro no router ({err}), fallback Claude")
 
         # Parse ROUTE: a,b,c
-        route_match = re.search(r"ROUTE:\s*([\w,\s]+)", text, re.IGNORECASE)
+        route_match = re.search(r"ROUTE:[ \t]*([\w, \t-]+)", text, re.IGNORECASE)  # só a linha do ROUTE: com \s engolia "REASON" e perdia a última IA
         reason_match = re.search(r"REASON:\s*(.+?)(?:\n|$)", text, re.IGNORECASE)
         if not route_match:
             return (["claude"], "router sem ROUTE válido, fallback Claude")
         keys_raw = route_match.group(1).strip()
         keys = [k.strip().lower() for k in keys_raw.split(",") if k.strip()]
         # Filtra só agentes que existem E estão enabled
-        valid = [k for k in keys if k in self.personas and self.personas[k].enabled]
+        valid = [k for k in keys if k in self.personas and self.personas[k].enabled
+                 and (k == "opencode" or not self.personas[k].manual_only)]  # sob demanda (fable) nunca entra pela rota
+        if len(valid) > 1:
+            valid = [k for k in valid if k != "opencode"]  # texto mecânico: só sozinho
+        valid = list(dict.fromkeys(valid))[:3]
         if not valid:
             return (["claude"], "router sugeriu agentes inválidos, fallback Claude")
         reason = reason_match.group(1).strip() if reason_match else "sem razão dada"
@@ -407,7 +426,11 @@ class Orchestrator:
                 target, recent, original_message,
                 from_name, handoff_reason, qdrant_context,
             )
-            text, dur, err = await invoke_agent(target, prompt)
+            model = (
+                parse_local_model(handoff_reason)
+                if target.adapter == "ollama" else None
+            )
+            text, dur, err = await invoke_agent(target, prompt, model=model)
             msg = ChatMessage(
                 sender=target.key, text=text or "", duration=dur, error=err,
                 kind="chat",
@@ -498,7 +521,7 @@ class Orchestrator:
                 lines = []
                 for k, txt in positions.items():
                     p = self.personas[k]
-                    lines.append(f"{p.emoji} {p.name} disse:\n{txt[:400]}")
+                    lines.append(f"{p.emoji} {p.name} disse:\n{txt[:6000]}")
                 round_context = (
                     "Posições atuais dos outros agentes na rodada anterior:\n\n"
                     + "\n\n".join(lines)

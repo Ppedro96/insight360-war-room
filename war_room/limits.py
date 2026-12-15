@@ -89,7 +89,6 @@ def claude_limits(force=False):
 # War Room equivalem a "cheio" na janela — chute calibrável, não número oficial.
 AGENT_WINDOWS = {
     "codex":       ("5h",  5 * 3600,    60),
-    "gemini":      ("dia", 24 * 3600, 1000),   # free Google login ~1000 req/dia
     "antigravity": ("dia", 24 * 3600,  100),
     "grok":        ("mês", 30 * 86400, 500),
     "opencode":    ("dia", 24 * 3600,  200),

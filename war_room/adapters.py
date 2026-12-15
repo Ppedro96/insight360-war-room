@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Optional, Callable, Awaitable
 import httpx
+from .modelos import OPENROUTER, ambiente
 from war_room.personas import (
     Persona, SYSTEM_PROMPT_TEMPLATE, PERSONA_TRAITS,
     VOTE_PROMPT_TEMPLATE, DEBATE_PROMPT_TEMPLATE, SYNTHESIS_PROMPT,
@@ -112,12 +113,87 @@ def build_synthesis_prompt(topic: str, positions: str) -> str:
     return SYNTHESIS_PROMPT.format(topic=topic, positions=positions)
 
 
-OPENROUTER_FALLBACKS = [
-    "openai/gpt-oss-120b:free",
-    "z-ai/glm-4.5-air:free",
-    "qwen/qwen3-next-80b-a3b-instruct:free",
-    "nvidia/nemotron-3-super-120b-a12b:free",
-]
+OPENROUTER_FALLBACKS = OPENROUTER
+
+OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
+OLLAMA_DEFAULT_MODEL = "qwen3:14b"
+OLLAMA_CPU_MODEL = "qwen3:30b-a3b"
+
+
+async def invoke_ollama(
+    persona: Persona,
+    prompt: str,
+    model: Optional[str] = None,
+    on_event: Optional[Callable[[str, dict], Awaitable[None]]] = None,
+) -> tuple[str, float, Optional[str]]:
+    """Invoca o Ollama local e acumula os chunks NDJSON da resposta."""
+    selected_model = model or persona.ollama_model or OLLAMA_DEFAULT_MODEL
+    payload = {
+        "model": selected_model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+        "keep_alive": "5m" if selected_model == OLLAMA_CPU_MODEL else "0",
+    }
+    if selected_model == OLLAMA_CPU_MODEL:
+        payload["options"] = {"num_gpu": 0}
+
+    start = time.monotonic()
+    full_text = ""
+    try:
+        async with httpx.AsyncClient(timeout=persona.timeout) as c:
+            async with c.stream("POST", OLLAMA_CHAT_URL, json=payload) as response:
+                if response.status_code < 200 or response.status_code >= 300:
+                    body = (await response.aread()).decode("utf-8", errors="replace")
+                    return (
+                        "",
+                        time.monotonic() - start,
+                        f"HTTP {response.status_code}: {body[:200]}",
+                    )
+
+                line_number = 0
+                async for line in response.aiter_lines():
+                    if not line.strip():
+                        continue
+                    line_number += 1
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        return (
+                            full_text,
+                            time.monotonic() - start,
+                            f"NDJSON inválido na linha {line_number}",
+                        )
+
+                    if not isinstance(event, dict):
+                        return (
+                            full_text,
+                            time.monotonic() - start,
+                            f"NDJSON inválido na linha {line_number}",
+                        )
+                    if "error" in event:
+                        detail = event["error"]
+                        if isinstance(detail, dict):
+                            detail = detail.get("message") or detail
+                        return (
+                            full_text,
+                            time.monotonic() - start,
+                            f"Ollama: {detail}",
+                        )
+
+                    message = event.get("message") or {}
+                    chunk = message.get("content", "") if isinstance(message, dict) else ""
+                    if chunk:
+                        full_text += chunk
+                        if on_event is not None:
+                            await on_event("text", {"chunk": chunk})
+    except Exception as e:
+        return (
+            full_text,
+            time.monotonic() - start,
+            f"Ollama: {type(e).__name__}: {e}",
+        )
+
+    return (full_text, time.monotonic() - start, None)
 
 
 async def invoke_openrouter(
@@ -148,13 +224,18 @@ async def invoke_openrouter(
                         "model": model,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.7,
+                        "reasoning": {"effort": "high"},
                     },
                 )
                 d = r.json()
                 if "error" in d:
                     last_err = f"{model}: {d['error'].get('message','?')[:80]}"
                     continue
-                text = d["choices"][0]["message"]["content"].strip()
+                text = (d["choices"][0]["message"].get("content") or "").strip()
+                if not text:
+                    last_err = f"{model}: resposta vazia"
+                    continue
+                persona.ultimo_modelo = d.get("model") or model
                 return (text, time.monotonic() - start, None)
             except Exception as e:
                 last_err = f"{model}: {type(e).__name__}: {e}"
@@ -286,6 +367,7 @@ async def _invoke_subprocess_once(
         env.update(persona.extra_env)
     # v0.8: marca env pra .git/hooks/pre-push detectar e bloquear push automático
     env["WAR_ROOM_AGENT_CLI"] = persona.key
+    ambiente(env)
     cmd = list(cmd_override or persona.cmd) + [prompt]
     start = time.monotonic()
     try:
@@ -374,6 +456,7 @@ async def _invoke_subprocess_streaming_once(
     cmd = list(base_cmd) + [prompt]
     # v0.8: env var pra hook git pre-push detectar agente
     env["WAR_ROOM_AGENT_CLI"] = persona.key
+    ambiente(env)
     start = time.monotonic()
     full_text = ""
     err: Optional[str] = None
@@ -465,6 +548,7 @@ async def invoke_agent(
     extra_env: Optional[dict] = None,
     on_event: Optional[Callable[[str, dict], Awaitable[None]]] = None,
     mcp_exec: bool = False,
+    model: Optional[str] = None,
 ) -> tuple[str, float, Optional[str]]:
     """mcp_exec=True usa persona.cmd_mcp_exec(_streaming) pra auto-approve tool calls.
 
@@ -478,6 +562,9 @@ async def invoke_agent(
         return await invoke_openrouter(persona, prompt)
     if persona.adapter == "xai_image":
         return await invoke_xai_image(persona, prompt)
+    if persona.adapter == "ollama":
+        return await invoke_ollama(
+            persona, prompt, model=model, on_event=on_event)
 
     # MCP exec mode com streaming (Claude vê tool calls ao vivo)
     if (mcp_exec and persona.cmd_mcp_exec_streaming

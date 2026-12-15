@@ -21,14 +21,14 @@ def wizard(cfg: Config) -> Config:
     """Wizard primeira execução. Retorna cfg atualizada."""
     c.print(Panel.fit(
         "[bold cyan]Insight 360 — War Room[/]\n"
-        "Sala de chat com 9 agentes IA trabalhando juntos.\n"
+        "Sala de chat com 9 personas IA trabalhando juntas.\n"
         "[dim]Esta tela aparece só na primeira execução.[/]",
         border_style="cyan",
     ))
 
     # Verifica binários instalados
     bins = {
-        "claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI",
+        "claude": "Claude Code", "codex": "Codex",
         "agy": "Antigravity", "grok": "Grok Build", "opencode": "OpenCode",
         "cursor-agent": "Cursor", "copilot": "GitHub Copilot",
     }
