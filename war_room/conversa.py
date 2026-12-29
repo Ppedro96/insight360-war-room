@@ -10,6 +10,7 @@ from .adapters import invoke_agent
 from .orchestrator import parse_handoffs
 
 JOBS = Path.home() / ".local/state/openclaw-delegate"
+MEMORIA_MAX = 3800  # caracteres por memória no Qdrant (o MCP da memória aceita até 4000)
 ARGMAX = 118000  # o prompt vai como argumento do CLI, e o Linux corta em 128 KB por argumento
 
 REPLICA = """{guard}RODADA DE RÉPLICA. As outras IAs do War Room responderam a mesma tarefa sem ver a sua resposta. Leia tudo e reaja.
@@ -141,6 +142,9 @@ Faça a sua parte e responda direto. Não passe a bola de novo."""
 _IMPASSE = re.compile(r"(?im)^[ \t*#>_-]*IMPASSE[ \t*_]*:[ \t*_]*(sim|n[ãa]o)\b[ \t*_|:.,;—–-]*(.*)$")
 _CHAMADA = re.compile(r"<(?:\w+:)?(?:invoke|function_calls|parameter)\b", re.I)
 _TITULO = re.compile(r"(?im)^[ \t*#>_-]*RECOMENDAÇÃO\b")
+_SECAO = re.compile(r"(?m)^[ \t*#>_]*(RECOMENDAÇÃO|DECIDIDO PELO FABLE|CONSENSO|DIVERGÊNCIA|CONFERIR ANTES)[ \t*_]*(?::|$)")
+# ordem em que as seções encolhem quando a conclusão não cabe na memória; "" é texto fora de seção
+_ENCOLHE = (("",), ("CONSENSO", "DIVERGÊNCIA"), ("RECOMENDAÇÃO", "DECIDIDO PELO FABLE"), ("CONFERIR ANTES",))
 
 
 def _b(t):
@@ -292,15 +296,49 @@ async def fecho(m, task, guard, ctx, replies, pergunta, decisao, avisa=None, lim
     return sum(await asyncio.gather(*(uma(r) for r in ok)))
 
 
+def _apara(t, n):
+    """Corta em n caracteres, no fim de uma linha quando dá, e marca o corte."""
+    marca = " [...cortado]"
+    if len(t) <= n:
+        return t
+    t = t[:max(0, n - len(marca))]
+    fim = t.rfind("\n")
+    return (t[:fim] if fim > len(t) // 2 else t).rstrip() + marca
+
+
+def resume(txt, teto, job):
+    """Conclusão em até teto caracteres. Quem perde texto primeiro é CONSENSO e DIVERGÊNCIA; CONFERIR ANTES é a última."""
+    if len(txt) <= teto:
+        return txt
+    aviso = f"\n\n[cortada pra caber na memória; inteira no result.json do job {job}]"
+    ms = list(_SECAO.finditer(txt))
+    cortes = [0] + [m.start() for m in ms] + [len(txt)]
+    partes = [[nome, txt[a:b].strip()] for nome, a, b in zip([""] + [m.group(1) for m in ms], cortes, cortes[1:])]
+    partes = [p for p in partes if p[1]]
+    teto -= len(aviso) + 2 * (len(partes) - 1)
+    for grupo in _ENCOLHE:
+        sobra = sum(len(p[1]) for p in partes) - teto
+        if sobra <= 0:
+            break
+        dele = [p for p in partes if p[0] in grupo]
+        cabe = sum(len(p[1]) for p in dele) - sobra
+        for i, p in enumerate(sorted(dele, key=lambda p: len(p[1]))):  # a curta fica inteira e a longa cede; o título sempre fica
+            p[1] = _apara(p[1], max(80, cabe // (len(dele) - i)))
+            cabe -= len(p[1])
+    return "\n\n".join(p[1] for p in partes) + aviso
+
+
 async def salva(task, txt, rota, job, fable=False):
     """Guarda só a conclusão no Qdrant; a discussão inteira fica no result.json do job."""
     from .qdrant import memoria_salvar
     tit = next((l.strip() for l in task.splitlines() if l.strip()), "tarefa")[:300]
-    corpo = (f"{datetime.now():%d/%m/%Y %Hh%M} - WAR ROOM, conclusão de discussão entre {', '.join(rota)} (job {job})"
-             + (", com impasse decidido pelo Fable" if fable else "")
-             + f". OPINIÃO DAS IAs, ainda não aprovada pelo Pedro nem validada no estado real.\nPERGUNTA: {tit}\n\n{txt}")
+    cab = (f"{datetime.now():%d/%m/%Y %Hh%M} - WAR ROOM, conclusão de discussão entre {', '.join(rota)} (job {job})"
+           + (", com impasse decidido pelo Fable" if fable else "")
+           + f". OPINIÃO DAS IAs, ainda não aprovada pelo Pedro nem validada no estado real.\nPERGUNTA: {tit}\n\n")
+    cab = modelos.mascara(cab)
+    corpo = cab + resume(modelos.mascara(txt), MEMORIA_MAX - len(cab), job)
     tags = ["war-room", "sintese", f"job-{job[:8]}", f"{datetime.now():%Y%m%d}"] + (["desempate-fable"] if fable else [])
-    d = await memoria_salvar(conteudo=modelos.mascara(corpo)[:3800], projeto="war-room", tipo="sintese-debate", tags=tags, origem="war-room")
+    d = await memoria_salvar(conteudo=corpo[:MEMORIA_MAX], projeto="war-room", tipo="sintese-debate", tags=tags, origem="war-room")
     return d.get("id") or (d.get("detail") or {}).get("id") or bool(d)
 
 

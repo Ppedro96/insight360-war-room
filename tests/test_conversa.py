@@ -183,4 +183,61 @@ for cmd, esforco in ((modelos.ROTEADOR, "low"), (modelos.SINTETIZADOR, "high")):
     assert "--safe-mode" in cmd and cmd[cmd.index("--tools") + 1] == "" and cmd[-2:] == ["--effort", esforco], cmd
 for pr in (conversa.SINTESE, conversa.SINTESE_FINAL):
     assert "não tem ferramenta" in pr and "comece a resposta direto em RECOMENDAÇÃO" in pr, pr
-print("ok: 16 casos")
+# 17. conclusão longa na memória: corta por seção, com RECOMENDAÇÃO e CONFERIR ANTES inteiras
+def bloco(titulo, linhas):
+    return titulo + "\n" + "\n".join(f"- {titulo.strip('*: ').lower()} {i} " + "x" * 80 for i in range(linhas))
+
+
+def monta(rec, con, div, conf, fable=0):
+    ps = [bloco("**RECOMENDAÇÃO:**", rec)] + ([bloco("**DECIDIDO PELO FABLE:**", fable)] if fable else [])
+    return "\n\n".join(ps + [bloco("**CONSENSO:**", con), bloco("**DIVERGÊNCIA:**", div), bloco("**CONFERIR ANTES:**", conf)])
+
+
+gravado = []
+
+
+async def memoria_falsa(**k):
+    gravado.append(k)
+    return {"id": "id-teste"}
+
+
+from war_room import qdrant
+qdrant_real, qdrant.memoria_salvar = qdrant.memoria_salvar, memoria_falsa
+JOB = "12345678-0000-4000-8000-000000000001"
+
+
+def grava(txt, tarefa="tarefa de teste"):
+    gravado.clear()
+    assert asyncio.run(conversa.salva(tarefa, txt, ["claude", "codex"], JOB)) == "id-teste"
+    return gravado[0]["conteudo"]
+
+
+try:
+    curta = monta(3, 3, 3, 3)
+    assert grava(curta).endswith(curta), "conclusão que cabe vai inteira"
+
+    longa = monta(10, 14, 14, 8)
+    c = grava(longa, "t" * 400)
+    assert len(c) <= 3800 and bloco("**RECOMENDAÇÃO:**", 10) in c and bloco("**CONFERIR ANTES:**", 8) in c, c
+    assert "**CONSENSO:**" in c and "**DIVERGÊNCIA:**" in c and "- consenso 0 " in c and "- divergência 0 " in c, c
+    assert c.count("[...cortado]") == 2 and f"result.json do job {JOB}" in c.splitlines()[-1], c
+
+    c = grava(monta(8, 14, 14, 8, fable=5))
+    assert len(c) <= 3800 and bloco("**DECIDIDO PELO FABLE:**", 5) in c and bloco("**CONFERIR ANTES:**", 8) in c, c
+
+    for n in range(1500, 2300, 7):  # seção curta não cede, e o que falta sai da outra, nunca da recomendação
+        rec, conf = bloco("**RECOMENDAÇÃO:**", 12), bloco("**CONFERIR ANTES:**", 8)
+        c = grava(f"{rec}\n\n**CONSENSO:** {('ponto ' * 500)[:n].strip()}\n\n**DIVERGÊNCIA:** nenhuma\n\n{conf}")
+        assert len(c) <= 3800 and rec in c and conf in c and "**DIVERGÊNCIA:** nenhuma" in c and (n < 1700 or "[...cortado]" in c), (n, c)
+
+    c = grava(monta(40, 10, 10, 12))  # nem tirando consenso e divergência cabe: encolhe a recomendação, não o CONFERIR
+    assert len(c) <= 3800 and "- recomendação 0 " in c and bloco("**CONFERIR ANTES:**", 12) in c, c
+
+    c = grava(monta(5, 5, 5, 60))  # o CONFERIR sozinho não cabe
+    assert len(c) <= 3800 and all(t in c for t in ("**RECOMENDAÇÃO:**", "**CONFERIR ANTES:**", "- conferir antes 0 ")) and "result.json do job" in c, c
+
+    c = grava("RECOMENDAÇÃO fora do formato " + "y " * 4000)
+    assert len(c) <= 3800 and "result.json do job" in c, c
+finally:
+    qdrant.memoria_salvar = qdrant_real
+print("ok: 17 casos")
