@@ -20,9 +20,9 @@ def notas(job):
     """Notas do placar, se o job já tem."""
     try:
         p = json.loads((JOBS / job / "placar.json").read_text())
-        ls = [f'- {n["ia"]}: {n["nota"]}. {n["motivo"]}' for n in p["notas"]]
+        ls = [f'- {n["ia"]}: {str(n["nota"]).replace(".", ",")}. {n["motivo"]}' for n in p["notas"]]
         return (f'## Notas do placar (tipo: {p["tipo"]})\n\n' + "\n".join(ls)
-                + "\n\n2 = trouxe o que decidiu, 1 = certa sem acrescentar, 0 = errou algo que mudaria a decisão. Dadas por IA, às cegas.")
+                + "\n\n2 = trouxe o que decidiu, 1 = certa sem acrescentar, 0 = errou algo que mudaria a decisão. Média de dois juízos às cegas, feitos por IA.")
     except (OSError, ValueError, KeyError, TypeError):
         return ""
 
