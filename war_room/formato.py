@@ -1,5 +1,6 @@
 """Como um job do War Room aparece pro cliente MCP. Fica aqui, e não no servidor MCP, porque o runner carrega este
 arquivo a cada chamada (status --texto): mudar a apresentação não exige reiniciar o Claude Desktop."""
+import json
 from pathlib import Path
 
 JOBS = Path.home() / ".local/state/openclaw-delegate"
@@ -13,6 +14,17 @@ def roster(ag):
           + (f' ({PAPEL.get(a["key"], "só sob demanda")})' if a.get("sob_demanda") else "") for a in ag if a.get("enabled")]
     off = [a["key"] for a in ag if not a.get("enabled")]
     return "Habilitadas:\n" + ("\n".join(on) or "nenhuma") + f'\nDesligadas: {", ".join(off) or "nenhuma"}'
+
+
+def notas(job):
+    """Notas do placar, se o job já tem."""
+    try:
+        p = json.loads((JOBS / job / "placar.json").read_text())
+        ls = [f'- {n["ia"]}: {n["nota"]}. {n["motivo"]}' for n in p["notas"]]
+        return (f'## Notas do placar (tipo: {p["tipo"]})\n\n' + "\n".join(ls)
+                + "\n\n2 = trouxe o que decidiu, 1 = certa sem acrescentar, 0 = errou algo que mudaria a decisão. Dadas por IA, às cegas.")
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
 
 
 def texto(res, job):
@@ -84,4 +96,6 @@ def texto(res, job):
         out.append(f'Em andamento. Aguardando: {", ".join(pend) or res.get("stage") or "início"}. Consulte de novo com warroom_status.')
     elif resp:
         out.append(f'Pra continuar esta discussão com as mesmas IAs: warroom_perguntar(continuar_job="{job}").')
+    if st != "running" and notas(job):
+        out.append(notas(job))
     return "\n\n".join(out)
