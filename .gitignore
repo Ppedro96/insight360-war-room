@@ -33,3 +33,7 @@ Thumbs.db
 # Cópias de segurança feitas na mão antes de editar
 *.bak-*
 *.before-*
+
+# Onboarding interno dos CLIs (o install.sh cria o link quando o arquivo existe)
+AGENTS.md
+AGENT-ONBOARDING-INSIGHT360.md
