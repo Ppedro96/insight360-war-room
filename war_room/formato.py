@@ -33,13 +33,15 @@ def texto(res, job):
         quando = "do desempate do Fable" if decidiu else "da réplica"
         out.append(f'## Conclusão (síntese do Opus 5.5 depois {quando})\n\n{res["sintese"]}')
     elif res.get("sintese_erro"):
-        out.append(f'Síntese falhou: {res["sintese_erro"]}')
+        e = str(res["sintese_erro"])
+        out.append(f'## {e[:1].upper() + e[1:]}\n\nNada foi gravado na memória. As respostas das IAs estão abaixo.')
     if res.get("impasse"):
         if fb.get("text"):
             out.append(f'## Impasse decidido pelo Fable ({float(fb.get("duration_seconds") or 0):.0f}s)\n\n'
                        f'Ponto travado: {res["impasse"]}\n\n{fb["text"]}')
             if res.get("sintese_final_erro"):
-                out.append(f'A síntese final falhou ({res["sintese_final_erro"]}); a conclusão acima é a de antes do desempate.')
+                out.append(f'Síntese final: {res["sintese_final_erro"]}. A conclusão acima é a prévia, de antes do desempate, '
+                           'e não foi gravada na memória.')
         elif st == "running":
             out.append(f'A roda travou em: {res["impasse"]}\nO Fable foi chamado pra decidir.')
         else:

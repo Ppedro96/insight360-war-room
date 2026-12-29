@@ -25,8 +25,10 @@ TIMEOUT = {"claude": 900, "fable": 1800, "codex": 1200, "antigravity": 900, "gro
 # OpenRouter só com :free (sem custo). O primeiro é sempre o GLM mais novo; se estiver congestionado, desce a lista.
 OPENROUTER = ["~z-ai/glm-latest:free", "nvidia/nemotron-3-ultra-550b-a55b:free",
               "nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-31b-it:free"]
-# Roteador: mesmo Opus, esforço baixo e sem ferramentas/MCP, porque só escolhe quem responde
-ROTEADOR = ["claude", "-p", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config",
+# Roteador: mesmo Opus, esforço baixo e sem ferramentas/MCP, porque só escolhe quem responde.
+# --safe-mode: sem CLAUDE.md, plugins e hooks da máquina (mantém o login). Em 29/12/2026 a regra "confira o estado real"
+# do AGENTS.md chegava aqui sem ferramenta nenhuma, e a síntese às vezes saía como chamada de Bash escrita em texto.
+ROTEADOR = ["claude", "-p", "--safe-mode", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config",
             "--tools", "", "--model", "claude-opus-5-5", "--effort", "low"]
 
 # Síntese da discussão: Opus com esforço alto, também sem ferramentas (trabalha só com o que as IAs disseram)
