@@ -1,6 +1,6 @@
 """Placar das IAs do War Room com juiz de mentira (não gasta cota nem usa rede).
 Rodar: ~/insight360/war-room/.venv/bin/python ~/insight360/war-room/tests/test_placar.py"""
-import asyncio, io, json, sys, tempfile, time
+import asyncio, io, json, os, sys, tempfile, time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -240,6 +240,70 @@ try:
                     assert ordem == espera and json.loads((d / "result.json").read_text())["status"] == "completed", (i, ordem)
             finally:
                 runner.JOBS, runner.execute, runner.notify_completion, placar.registra, sys.argv = guardas
+
+        # 12. conferido na prática: só IA que respondeu, sempre com prova, e a última palavra vale
+        J = Path(tmp)
+        d = job("c1", res(resp("claude"), resp("codex"), resp("grok"), resp("cursor", "", error="caiu"))); antes = (d / "result.json").read_bytes()
+        prova = "rodei o teste X e a porta era 80"
+        for ruim in ((["claude"], [], ""), (["claude"], [], "ok"), ([], [], prova), (["claude"], ["claude"], prova), (["fulano"], [], prova), (["cursor"], [], prova)):
+            assert placar.confere(d, *ruim) and not (d / "resultado.json").exists(), ruim
+        assert placar.confere(J / "nao-existe", ["claude"], [], prova)
+        assert placar.confere(d, ["Claude", " codex "], ["grok"], prova, "teste") is None
+        assert placar.confere(d, ["grok"], [], "refiz com outro dado: sk-abcdefghij0123456789 e deu certo") is None
+        c = placar.conferidos(d)
+        assert {ia: x["acertou"] for ia, x in c.items()} == {"claude": True, "codex": True, "grok": True} and c["claude"]["prova"] == prova, c
+        assert "sk-abc" not in (d / "resultado.json").read_text(), "chave na prova tem que sair mascarada"
+        assert (d / "resultado.json").stat().st_mode & 0o777 == 0o600 and (d / "result.json").read_bytes() == antes and not list(d.glob("*.tmp"))
+        assert len(json.loads((d / "resultado.json").read_text())["registros"]) == 2 and placar.conferidos(J / "j1") == {}
+        (J / "j2/resultado.json").write_text("{quebrado")
+        assert placar.conferidos(J / "j2") == {} and "ilegível" in placar.confere(J / "j2", ["claude"], [], prova)  # não apaga o que não entende
+
+        # 13. aparece no fim do job; sem registro, a tela lembra de registrar
+        guarda, formato.JOBS = formato.JOBS, J
+        try:
+            t = formato.texto(dict(r, status="completed"), "c1")
+            assert "Conferido na prática" in t and "claude: acertou" in t and prova in t and "warroom_resultado" not in t, t
+            t = formato.texto(dict(r, status="completed"), "j1")
+            assert "Conferido na prática" not in t and 'warroom_resultado(job_id="j1"' in t, t
+            assert "warroom_resultado" not in formato.texto(dict(r, status="running"), "j3")
+        finally:
+            formato.JOBS = guarda
+
+        # 14. soma do conferido: mesmas regras (90 dias, modelo de hoje), separada da ordem do juiz
+        with tempfile.TemporaryDirectory() as tmp3:
+            J = Path(tmp3)
+            for nome, dias, ac, er, modelo in (("a", 0, ["grok"], ["claude"], None), ("b", 0, ["grok"], [], None), ("velho", 91, ["grok"], [], None), ("outro", 0, [], ["grok"], "grok-4.0")):
+                x = res(resp("claude"), resp("grok")); x["responses"][1]["model"] = modelo or MOD["grok"]
+                assert placar.confere(job(nome, x, dias=dias), ac, er, prova) is None
+            q = placar.soma_conferido(M, J)
+            assert q["grok"] == {"acertou": 2, "errou": 0} and q["claude"] == {"acertou": 0, "errou": 1} and q["codex"] == {"acertou": 0, "errou": 0}, q
+            t = placar.tabela(placar.soma(M, J), q)
+            assert "Conferido na prática" in t and "| 2 de 2 |" in t and "| 0 de 1 |" in t, t
+
+            # 15. ação "resultado" do runner: aceita o começo do ID, devolve o motivo do erro, e IA da roda não se avalia
+            guarda, argv, ent = runner.JOBS, sys.argv, sys.stdin
+            JID = "abcdef12-0000-4000-8000-000000000001"; job(JID, res(resp("claude"), resp("grok")))
+            def chama(*args, entrada=""):
+                sys.argv = ["runner.py", *args]; sys.stdin = io.StringIO(entrada); saida = io.StringIO()
+                with redirect_stdout(saida):
+                    runner.main()
+                return json.loads(saida.getvalue())
+            bom = json.dumps({"acertou": ["grok"], "errou": ["claude"], "prova": prova, "origem": "teste"})
+            try:
+                runner.JOBS = formato.JOBS = J
+                os.environ["WAR_ROOM_AGENT_CLI"] = "grok"
+                x = chama("resultado", "abcdef12", entrada=bom)
+                assert not x["ok"] and "própri" in x["error"] and not (J / JID / "resultado.json").exists(), x
+                del os.environ["WAR_ROOM_AGENT_CLI"]
+                x = chama("resultado", "abcdef12", entrada=bom)
+                assert x["ok"] and x["job_id"] == JID and "grok: acertou" in x["texto"], x
+                for alvo, entrada in (("abcdef12", "não é json"), ("abcdef12", "[]"), ("abcdef12", '{"acertou": ["grok"]}'), ("99999999", bom), ("abcdef12", '{"acertou": "grok", "prova": 5}')):
+                    x = chama("resultado", alvo, entrada=entrada)
+                    assert x["ok"] is False and x["error"], (alvo, entrada, x)
+                assert chama("placar", "--texto")["conferido"]["grok"] == {"acertou": 3, "errou": 0}
+            finally:
+                os.environ.pop("WAR_ROOM_AGENT_CLI", None)
+                runner.JOBS, formato.JOBS, sys.argv, sys.stdin = guarda, guarda, argv, ent
 finally:
     placar.invoke_agent = real
-print("ok: 11 casos")
+print("ok: 15 casos")

@@ -3,6 +3,8 @@ arquivo a cada chamada (status --texto): mudar a apresentação não exige reini
 import json
 from pathlib import Path
 
+from . import placar
+
 JOBS = Path.home() / ".local/state/openclaw-delegate"
 MAX_TXT = 20000
 PAPEL = {"fable": "encerra impasse: entra sozinho quando a roda trava", "opencode": "só texto mecânico, sempre sozinho"}
@@ -30,6 +32,12 @@ def notas(job):
                 + "\n\nDa que mais contribuiu pra conclusão pra que menos, em dois juízos às cegas feitos por IA, com a ordem das respostas trocada.")
     except (OSError, ValueError, KeyError, TypeError):
         return ""
+
+
+def conferido(job):
+    """O que alguém já conferiu no estado real sobre as respostas deste job."""
+    c = placar.conferidos(JOBS / job)
+    return "## Conferido na prática\n\n" + "\n".join(f'- {ia}: {"acertou" if x["acertou"] else "errou"}. {x["prova"]}' for ia, x in c.items()) if c else ""
 
 
 def texto(res, job):
@@ -101,6 +109,12 @@ def texto(res, job):
         out.append(f'Em andamento. Aguardando: {", ".join(pend) or res.get("stage") or "início"}. Consulte de novo com warroom_status.')
     elif resp:
         out.append(f'Pra continuar esta discussão com as mesmas IAs: warroom_perguntar(continuar_job="{job}").')
+    if res.get("sintese") and res.get("sintese_fora_da_memoria"):
+        out.append(f'Esta conclusão não foi pra memória: {res["sintese_fora_da_memoria"]}.')
     if st != "running" and notas(job):
         out.append(notas(job))
+    if st != "running" and conferido(job):
+        out.append(conferido(job))
+    elif st == "completed" and resp:
+        out.append(f'Quando conferir no estado real (teste, log, banco) quem acertou, registre: warroom_resultado(job_id="{job}", acertou=..., errou=..., prova=...).')
     return "\n\n".join(out)

@@ -1,7 +1,8 @@
 """Placar das IAs do War Room, etapa 1 (29/12/2026): só registra nota, nenhuma rota muda.
 Depois da conclusão, um juiz recebe a tarefa, a conclusão e a primeira resposta de cada IA, sem saber de quem é cada uma, e põe
 as respostas em ordem de contribuição, sem empate; erro grave vai à parte. Cada job é julgado duas vezes, com as letras trocadas,
-e vale a média. Fica em placar.json, na pasta do job. O runner soma tudo na ação "placar"."""
+e vale a média. Fica em placar.json, na pasta do job. O runner soma tudo na ação "placar".
+O que alguém conferiu no estado real (teste, log, banco) vai à parte, em resultado.json: é fato, não nota de IA, e não se mistura."""
 import json, os, random, re, statistics, time
 from dataclasses import replace
 from datetime import datetime
@@ -113,7 +114,7 @@ def _le(txt, letras):
 async def _julga(m, task, conclusao, ok, letras):
     """Um veredito, com as letras dadas. Devolve ((tipo, {ia: (posição, motivo, erro)}), None) ou (None, erro)."""
     ok = sorted(ok, key=lambda r: letras[r["agent"]])
-    t, c = conversa.corta(task, 30000), conversa.corta(sem_credito(conclusao, letras), 12000)
+    t, c = conversa.corta_tarefa(task, 30000), conversa.corta(sem_credito(conclusao, letras), 12000)
     cabe = (conversa.ARGMAX - conversa._b(JUIZ) - conversa._b(t) - conversa._b(c) - 4000) // len(ok)
     prompt = JUIZ.format(task=t, conclusao=c, letras=", ".join(sorted(letras.values())), respostas="\n\n".join(
         f"=== IA-{letras[r['agent']]}\n{conversa.corta(sem_nome(r['text'], letras), cabe)}" for r in ok))
@@ -151,6 +152,16 @@ async def avalia(m, task, res, job):
             "notas": sorted(map(linha, ok), key=lambda n: (-n["pontos"], n["ia"]))}, None
 
 
+def _grava(arq, dado):
+    tmp = arq.with_suffix(".tmp")
+    with tmp.open("w") as f:
+        f.write(json.dumps(dado, ensure_ascii=False, indent=1))
+        f.flush()
+        os.fsync(f.fileno())  # sem isso, uma queda da máquina deixa o arquivo vazio e o job parece já ter nota
+    tmp.chmod(0o600)
+    tmp.replace(arq)
+
+
 async def registra(m, pasta):
     """Dá a nota de um job terminado e grava placar.json. Não toca no result.json. Devolve None ou o motivo de não ter nota."""
     arq = pasta / "placar.json"
@@ -159,14 +170,64 @@ async def registra(m, pasta):
     p, erro = await avalia(m, (pasta / "task.txt").read_text(), json.loads((pasta / "result.json").read_text()), pasta.name)
     if erro:
         return erro
-    tmp = pasta / "placar.tmp"
-    with tmp.open("w") as f:
-        f.write(json.dumps(p, ensure_ascii=False, indent=1))
-        f.flush()
-        os.fsync(f.fileno())  # sem isso, uma queda da máquina deixa o arquivo vazio e o job parece já ter nota
-    tmp.chmod(0o600)
-    tmp.replace(arq)
+    _grava(arq, p)
     return None
+
+
+def confere(pasta, acertou, errou, prova, origem=""):
+    """Registra quem acertou e quem errou, conferido no estado real. Devolve None ou o motivo de não ter registrado.
+    IA que não foi conferida fica de fora das duas listas. Registro novo soma aos antigos, e vale a última palavra sobre cada IA."""
+    if not all(isinstance(x, list) and all(isinstance(i, str) for i in x) for x in (acertou, errou)) or not isinstance(prova, str):
+        return "formato errado: acertou e errou são listas de IAs, e prova é texto"
+    acertou, errou = ([i.strip().lower() for i in x if i.strip()] for x in (acertou, errou))
+    try:
+        ias = [r["agent"] for r in conversa._validas(json.loads((pasta / "result.json").read_text()).get("responses") or [])]
+    except (OSError, ValueError):
+        return "o job não existe ou ainda não terminou"
+    if not acertou and not errou:
+        return "diga pelo menos uma IA que acertou ou que errou"
+    if fora := sorted(set(acertou + errou) - set(ias)):
+        return f"{', '.join(fora)} não respondeu neste job. Responderam: {', '.join(ias) or 'nenhuma'}"
+    if dupla := sorted(set(acertou) & set(errou)):
+        return f"{', '.join(dupla)} está nas duas listas"
+    if len(prova.strip()) < 15:
+        return "falta a prova: diga o que foi conferido e o que apareceu (teste, log, consulta, arquivo)"
+    arq, antes = pasta / "resultado.json", []
+    if arq.exists():
+        try:
+            antes = json.loads(arq.read_text())["registros"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return f"o resultado.json deste job está ilegível; confira {arq} antes de registrar de novo"
+    _grava(arq, {"registros": antes + [{"data": f"{datetime.now():%Y-%m-%dT%H:%M:%S}", "origem": str(origem)[:80], "acertou": acertou, "errou": errou,
+                                        "prova": modelos.mascara(prova.strip())[:1000]}]})
+    return None
+
+
+def conferidos(pasta):
+    """{ia: {acertou, prova, data}} com a última palavra sobre cada IA. Vazio se ninguém conferiu ou o arquivo não abre."""
+    try:
+        regs = json.loads((pasta / "resultado.json").read_text())["registros"]
+        return {ia: {"acertou": campo == "acertou", "prova": r["prova"], "data": r["data"]} for r in regs for campo in ("acertou", "errou") for ia in r[campo]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def soma_conferido(m, jobs):
+    """{ia: {acertou, errou}}. Mesmas regras da soma: últimos 90 dias e só o modelo que a IA usa hoje."""
+    hoje = {k: modelos.exibe(p) for k, p in m.personas.items() if p.enabled and not p.manual_only}
+    s = {ia: {"acertou": 0, "errou": 0} for ia in hoje}
+    for arq in jobs.glob("*/resultado.json"):
+        try:
+            r, meta = (json.loads((arq.parent / f).read_text()) for f in ("result.json", "meta.json"))
+            modelo = {x["agent"]: x.get("model") for x in r["responses"]}
+            if meta["created_at"] < time.time() - DIAS * 86400:
+                continue
+            for ia, c in conferidos(arq.parent).items():
+                if ia in hoje and hoje[ia] == modelo.get(ia):
+                    s[ia]["acertou" if c["acertou"] else "errou"] += 1
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return s
 
 
 def soma(m, jobs):
@@ -195,7 +256,7 @@ def soma(m, jobs):
     return {t: {ia: linha(c) for ia, c in d.items()} for t, d in casos.items()}
 
 
-def tabela(s):
+def tabela(s, conferido=None):
     def celula(c):
         if c.get("sem_dado"):
             return f"sem dado ({c['casos']})"
@@ -205,4 +266,7 @@ def tabela(s):
     return "\n".join(["| Tipo | " + " | ".join(ias) + " |", "|---" * (len(ias) + 1) + "|"]
                      + [f"| {t} | " + " | ".join(celula(d[ia]) for ia in ias) + " |" for t, d in s.items()]
                      + ["", f"Porcentagem = em quantos confrontos com as outras IAs da roda ela contribuiu mais (50% é o meio). Últimos {DIAS} dias, "
-                            f"só o modelo de hoje. Menos de {MINIMO} casos no tipo = sem dado."])
+                            f"só o modelo de hoje. Menos de {MINIMO} casos no tipo = sem dado."]
+                     + (["", "Conferido na prática, quantas vezes acertou:", "", "| " + " | ".join(ias) + " |", "|---" * len(ias) + "|",
+                         "| " + " | ".join(f"{c['acertou']} de {c['acertou'] + c['errou']}" if any(c.values()) else "nada ainda"
+                                           for c in map(conferido.get, ias)) + " |"] if conferido else []))
