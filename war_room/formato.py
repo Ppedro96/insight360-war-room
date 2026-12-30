@@ -17,12 +17,17 @@ def roster(ag):
 
 
 def notas(job):
-    """Notas do placar, se o job já tem."""
+    """Ordem de contribuição do placar, se o job já tem."""
+    def linha(n):
+        (a, b), erros = n["ordens"], list(dict.fromkeys(filter(None, n["erros"])))
+        s = f'- {n["ia"]}: {a}º. {n["motivo"]}' if a == b else f'- {n["ia"]}: {a}º e {b}º. {n["motivo"]}'
+        if erros:
+            s += ("\n  Erro grave: " if all(n["erros"]) else "\n  Possível erro grave (só numa das ordens): ") + " | na outra ordem: ".join(erros)
+        return s
     try:
         p = json.loads((JOBS / job / "placar.json").read_text())
-        ls = [f'- {n["ia"]}: {str(n["nota"]).replace(".", ",")}. {n["motivo"]}' for n in p["notas"]]
-        return (f'## Notas do placar (tipo: {p["tipo"]})\n\n' + "\n".join(ls)
-                + "\n\n2 = trouxe o que decidiu, 1 = certa sem acrescentar, 0 = errou algo que mudaria a decisão. Média de dois juízos às cegas, feitos por IA.")
+        return (f'## Contribuição de cada IA (tipo: {p["tipo"]})\n\n' + "\n".join(map(linha, p["notas"]))
+                + "\n\nDa que mais contribuiu pra conclusão pra que menos, em dois juízos às cegas feitos por IA, com a ordem das respostas trocada.")
     except (OSError, ValueError, KeyError, TypeError):
         return ""
 

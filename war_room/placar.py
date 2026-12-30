@@ -1,7 +1,7 @@
 """Placar das IAs do War Room, etapa 1 (29/12/2026): só registra nota, nenhuma rota muda.
-Depois da conclusão, um juiz recebe a tarefa, a conclusão e a primeira resposta de cada IA, sem saber de quem é cada uma, e dá
-nota de 0 a 2. Cada job é julgado duas vezes, com as letras trocadas, e vale a média. A nota fica em placar.json, na pasta do
-job. O runner soma tudo na ação "placar"."""
+Depois da conclusão, um juiz recebe a tarefa, a conclusão e a primeira resposta de cada IA, sem saber de quem é cada uma, e põe
+as respostas em ordem de contribuição, sem empate; erro grave vai à parte. Cada job é julgado duas vezes, com as letras trocadas,
+e vale a média. Fica em placar.json, na pasta do job. O runner soma tudo na ação "placar"."""
 import json, os, random, re, statistics, time
 from dataclasses import replace
 from datetime import datetime
@@ -12,10 +12,10 @@ from .adapters import invoke_agent
 TIPOS = ("codigo", "revisao", "decisao", "risco", "leitura")
 FORA = ("fable", "opencode")  # encerrador de impasse e texto mecânico não disputam nota
 MINIMO, DIAS = 5, 90          # casos no tipo pra valer, e janela da soma
-JUIZ_VERSAO = 2               # mudou o critério do juiz, sobe aqui: a soma só conta nota do juiz atual
+JUIZ_VERSAO = 3               # mudou o critério do juiz, sobe aqui: a soma só conta nota do juiz atual
 
-JUIZ = """Você dá nota às respostas de uma discussão entre IAs. Cada resposta tem uma letra sorteada e você não sabe de quem é.
-Julgue só o conteúdo: tamanho, capricho e tom não valem ponto. Aqui você não tem ferramenta; tudo o que existe está neste texto.
+JUIZ = """Você compara as respostas de uma discussão entre IAs. Cada resposta tem uma letra sorteada e você não sabe de quem é.
+Julgue só o conteúdo: tamanho, capricho e tom não contam. Aqui você não tem ferramenta; tudo o que existe está neste texto.
 
 TAREFA:
 {task}
@@ -33,13 +33,16 @@ decisao: escolher caminho, desenho ou prioridade
 risco: segurança, perda de dado ou dinheiro, o que pode dar errado
 leitura: ler material grande e tirar o que importa
 
-2. Dê a nota de cada resposta, comparando com a conclusão:
-2 = trouxe o ponto que decidiu a conclusão. Mais de uma pode ter 2, e pode ser que nenhuma tenha.
-1 = está certa, mas não acrescentou o que decidiu.
-0 = errou algo que mudaria a decisão.
+2. Ponha as respostas em ordem, da que mais contribuiu pra que menos contribuiu com a conclusão. Pra cada uma, pergunte o que a
+conclusão perderia se ela não existisse: ponto que só ela trouxe pesa mais, ponto que mais de uma trouxe pesa pouco pra todas, e
+ponto que a conclusão não usou não conta. Não existe empate: se duas parecem iguais, fica na frente a que deu a prova mais concreta.
 
-Responda só com o JSON, sem nada antes nem depois, com todas as letras ({letras}):
-{{"tipo": "<um dos cinco>", "notas": {{"A": {{"nota": 1, "motivo": "<o ponto concreto, em uma linha>"}}}}}}
+3. À parte da ordem, aponte erro grave: afirmação que o texto acima mostra estar errada e que levaria a uma decisão pior. Discordar
+da conclusão, faltar um ponto ou ter pouco detalhe não é erro grave. Isso não muda a ordem. Quase sempre não há nenhum.
+
+Responda só com o JSON, sem nada antes nem depois. Em "ordem" e "motivos" entram todas as letras ({letras}), uma vez cada; em
+"erros", só as letras com erro grave ({{}} se nenhuma):
+{{"tipo": "<um dos cinco>", "ordem": ["<a que mais contribuiu>", "<a seguinte>"], "motivos": {{"A": "<o que ela trouxe, em uma linha>"}}, "erros": {{}}}}
 No motivo, se citar outra resposta, escreva IA-A, IA-B."""
 
 # como cada IA é citada nos textos. "Opus" sozinho fica: quase sempre é o codec de áudio
@@ -76,31 +79,39 @@ def com_nome(txt, letras):
     return re.sub(r"\bIA-([A-Z])\b", lambda m: next((ia.capitalize() for ia, l in letras.items() if l == m.group(1)), m.group(0)), txt)
 
 
+_SEM_ERRO = re.compile(r"(?i)(nenhum(?: erro)?(?: grave)?\.?)?")  # às vezes o juiz escreve "nenhum" em vez de omitir
+
+
 def _le(txt, letras):
-    """Veredito do juiz em (tipo, {ia: (nota, motivo)}). ValueError diz o que veio errado."""
+    """Veredito do juiz em (tipo, {ia: (posição, motivo, erro grave ou None)}). ValueError diz o que veio errado."""
     m = re.search(r"\{.*\}", txt or "", re.S)
     try:
         v = json.loads(m.group(0)) if m else None
     except ValueError:
         v = None
-    if not isinstance(v, dict) or not isinstance(v.get("notas"), dict):
+    if not isinstance(v, dict):
         raise ValueError("não veio JSON no formato")
     if v.get("tipo") not in TIPOS:
         raise ValueError("tipo fora da lista")
-    if set(v["notas"]) != set(letras.values()):
-        raise ValueError("faltou ou sobrou letra")
+    ordem, motivos, erros = v.get("ordem"), v.get("motivos"), v.get("erros") or {}
+    if not isinstance(ordem, list) or sorted(map(str, ordem)) != sorted(letras.values()):
+        raise ValueError("ordem com letra faltando, sobrando ou repetida")
+    if not isinstance(motivos, dict) or not isinstance(erros, dict) or not set(erros) <= set(ordem):
+        raise ValueError("motivos ou erros fora do formato")
+    if any(not isinstance(x, (str, type(None))) for x in (*motivos.values(), *erros.values())):
+        raise ValueError("motivo ou erro que não é texto")
+    limpa = lambda x: com_nome(" ".join((x or "").split()), letras)[:400]
     saida = {}
     for ia, letra in letras.items():
-        x = v["notas"][letra] if isinstance(v["notas"][letra], dict) else {}
-        nota, motivo = x.get("nota"), " ".join(str(x.get("motivo") or "").split())
-        if type(nota) is not int or nota not in (0, 1, 2) or not motivo:
-            raise ValueError("nota ou motivo inválido")
-        saida[ia] = (nota, com_nome(motivo, letras)[:400])
+        motivo, erro = limpa(motivos.get(letra)), limpa(erros.get(letra))
+        if not motivo:
+            raise ValueError("faltou motivo")
+        saida[ia] = (ordem.index(letra) + 1, motivo, None if _SEM_ERRO.fullmatch(erro) else erro)
     return v["tipo"], saida
 
 
 async def _julga(m, task, conclusao, ok, letras):
-    """Um veredito, com as letras dadas. Devolve ((tipo, {ia: (nota, motivo)}), None) ou (None, erro)."""
+    """Um veredito, com as letras dadas. Devolve ((tipo, {ia: (posição, motivo, erro)}), None) ou (None, erro)."""
     ok = sorted(ok, key=lambda r: letras[r["agent"]])
     t, c = conversa.corta(task, 30000), conversa.corta(sem_credito(conclusao, letras), 12000)
     cabe = (conversa.ARGMAX - conversa._b(JUIZ) - conversa._b(t) - conversa._b(c) - 4000) // len(ok)
@@ -132,12 +143,12 @@ async def avalia(m, task, res, job):
         vs.append(v)
 
     def linha(r):
-        (n1, m1), (n2, m2) = (v[1][r["agent"]] for v in vs)
-        media = (n1 + n2) / 2
-        return {"ia": r["agent"], "modelo": r.get("model"), "nota": int(media) if n1 == n2 else media, "ordens": [n1, n2],
-                "motivo": m1 if n1 == n2 else f"({n1}) {m1} | na outra ordem ({n2}) {m2}"}
+        (p1, m1, e1), (p2, m2, e2) = (v[1][r["agent"]] for v in vs)
+        pontos = 1 - (p1 + p2 - 2) / 2 / (len(ok) - 1)  # parte das outras IAs que ficou atrás dela: 1 = todas, 0 = nenhuma
+        return {"ia": r["agent"], "modelo": r.get("model"), "pontos": round(pontos, 4), "ordens": [p1, p2],
+                "motivo": m1 if p1 == p2 else f"({p1}º) {m1} | na outra ordem ({p2}º) {m2}", "erros": [e1, e2]}
     return {"juiz": JUIZ_VERSAO, "tipo": vs[0][0], "data": f"{datetime.now():%Y-%m-%dT%H:%M:%S}",
-            "notas": [linha(r) for r in sorted(ok, key=lambda r: r["agent"])]}, None
+            "notas": sorted(map(linha, ok), key=lambda n: (-n["pontos"], n["ia"]))}, None
 
 
 async def registra(m, pasta):
@@ -159,7 +170,7 @@ async def registra(m, pasta):
 
 
 def soma(m, jobs):
-    """{tipo: {ia: casos, pontos, média e tempo mediano}}. Só os últimos 90 dias, o modelo que a IA usa hoje e o juiz atual."""
+    """{tipo: {ia: casos, pontos, média, erros graves (apontados nas duas ordens) e tempo mediano}}. Só os últimos 90 dias, o modelo que a IA usa hoje e o juiz atual."""
     hoje = {k: modelos.exibe(p) for k, p in m.personas.items() if p.enabled and not p.manual_only}
     casos = {t: {ia: [] for ia in hoje} for t in TIPOS}
     for arq in jobs.glob("*/placar.json"):
@@ -169,16 +180,18 @@ def soma(m, jobs):
                 continue
             seg = {x["agent"]: x.get("duration_seconds") or 0 for x in r["responses"]}
             for n in p["notas"]:
+                e1, e2 = n["erros"]
                 if hoje.get(n["ia"]) == n["modelo"]:
-                    casos[p["tipo"]][n["ia"]].append((n["nota"], seg.get(n["ia"], 0)))
+                    casos[p["tipo"]][n["ia"]].append((n["pontos"], seg.get(n["ia"], 0), bool(e1 and e2)))
         except (OSError, ValueError, KeyError, TypeError):
             continue  # um arquivo quebrado não derruba a soma
 
     def linha(c):
         if len(c) < MINIMO:
             return {"casos": len(c), "sem_dado": True}
-        pts = sum(n for n, _ in c)
-        return {"casos": len(c), "pontos": pts, "media": round(pts / len(c), 2), "tempo_mediano": round(statistics.median(s for _, s in c))}
+        pts = sum(x[0] for x in c)
+        return {"casos": len(c), "pontos": pts, "media": round(pts / len(c), 2),
+                "erros": sum(x[2] for x in c), "tempo_mediano": round(statistics.median(x[1] for x in c))}
     return {t: {ia: linha(c) for ia, c in d.items()} for t, d in casos.items()}
 
 
@@ -186,8 +199,10 @@ def tabela(s):
     def celula(c):
         if c.get("sem_dado"):
             return f"sem dado ({c['casos']})"
-        return f"{c['media']:.2f} ({c['casos']} casos, {c['pontos']:g} pts, {c['tempo_mediano']} s)".replace(".", ",")
+        erros = f", {c['erros']} erro{'s' * (c['erros'] > 1)} grave{'s' * (c['erros'] > 1)}" if c["erros"] else ""
+        return f"{c['media']:.0%} ({c['casos']} casos, {c['tempo_mediano']} s{erros})"
     ias = list(next(iter(s.values())))
     return "\n".join(["| Tipo | " + " | ".join(ias) + " |", "|---" * (len(ias) + 1) + "|"]
                      + [f"| {t} | " + " | ".join(celula(d[ia]) for ia in ias) + " |" for t, d in s.items()]
-                     + ["", f"Média de 0 a 2. Últimos {DIAS} dias, só o modelo de hoje. Menos de {MINIMO} casos no tipo = sem dado."])
+                     + ["", f"Porcentagem = em quantos confrontos com as outras IAs da roda ela contribuiu mais (50% é o meio). Últimos {DIAS} dias, "
+                            f"só o modelo de hoje. Menos de {MINIMO} casos no tipo = sem dado."])
