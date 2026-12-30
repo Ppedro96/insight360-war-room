@@ -5,12 +5,13 @@ from pathlib import Path
 
 _CLIS = Path.home() / ".local/opt/warroom-clis"
 def _bin(p, padrao): return str(p) if p.exists() else padrao
-# codex: cópia própria, pra atualizar sem derrubar sessões abertas do Codex Desktop
+# codex e claude: cópia própria, pra atualizar sem derrubar sessões abertas nem mexer no CLI global.
+# O claude daqui precisa ser 2.1.358 ou mais novo: os anteriores não reconhecem o Opus 5.6.
 # agy: MCP com "disabled": true na config faz o modo -p travar esperando conexão; remover a entrada em vez de desligar
-BIN = {"codex": _bin(_CLIS / "node_modules/.bin/codex", "codex")}
+BIN = {k: _bin(_CLIS / "node_modules/.bin" / k, k) for k in ("codex", "claude")}
 
 FLAGS = {
-    "claude": ["--model", "claude-opus-5-5", "--effort", "high"],
+    "claude": ["--model", "claude-opus-5-6", "--effort", "high"],
     "fable": ["--model", "fable", "--effort", "xhigh"],          # só sob demanda
     "codex": ["--model", "gpt-6.2-astra", "-c", "model_reasoning_effort=high"],
     "antigravity": ["--model", "gemini-4-carbon-high"],
@@ -18,7 +19,10 @@ FLAGS = {
     "cursor": ["--model", "auto"],                                # plano Free: só Auto e Grok
     "copilot": ["--model", "auto"],                               # plano Free: só Auto
 }
-NOME = {"claude": "Opus 5.5 (high)", "fable": "Fable 5.2 (xhigh)", "codex": "gpt-6.2-astra (high)",
+# Fora da réplica (30/12/2026): em 39 jobs a roda esperava 113 s só pela réplica do Grok, e em 10 conclusões refeitas sem ela
+# não apareceu perda clara. Ele responde a primeira rodada em high, e as outras leem e criticam. Pra voltar atrás: set()
+SEM_REPLICA = {"grok"}
+NOME = {"claude": "Opus 5.6 (high)", "fable": "Fable 5.2 (xhigh)", "codex": "gpt-6.2-astra (high)",
         "antigravity": "Gemini 4 Carbon (high)", "grok": "grok-4.7 (high)", "cursor": "Auto", "copilot": "Auto"}
 TIMEOUT = {"claude": 900, "fable": 1800, "codex": 1200, "antigravity": 900, "grok": 900,
            "cursor": 600, "copilot": 600, "opencode": 600}
@@ -28,8 +32,8 @@ OPENROUTER = ["~z-ai/glm-latest:free", "nvidia/nemotron-3-ultra-550b-a55b:free",
 # Roteador: mesmo Opus, esforço baixo e sem ferramentas/MCP, porque só escolhe quem responde.
 # --safe-mode: sem CLAUDE.md, plugins e hooks da máquina (mantém o login). Em 29/12/2026 a regra "confira o estado real"
 # do AGENTS.md chegava aqui sem ferramenta nenhuma, e a síntese às vezes saía como chamada de Bash escrita em texto.
-ROTEADOR = ["claude", "-p", "--safe-mode", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config",
-            "--tools", "", "--model", "claude-opus-5-5", "--effort", "low"]
+ROTEADOR = [BIN["claude"], "-p", "--safe-mode", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config",
+            "--tools", "", "--model", "claude-opus-5-6", "--effort", "low"]
 
 # Síntese da discussão: Opus com esforço alto, também sem ferramentas (trabalha só com o que as IAs disseram)
 SINTETIZADOR = ROTEADOR[:-1] + ["high"]
@@ -78,7 +82,7 @@ def mascara(t):
 
 
 _LOGIN = {
-    "claude": (["claude", "auth", "status"], r'"loggedIn":\s*true'),
+    "claude": ([BIN["claude"], "auth", "status"], r'"loggedIn":\s*true'),
     "codex": ([BIN["codex"], "login", "status"], r"Logged in"),
     "antigravity": (["agy", "models"], r"gemini-"),
     "grok": (["grok", "models"], r"You are logged in"),

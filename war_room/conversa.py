@@ -185,7 +185,9 @@ def _discussao(m, ok, teto):
     reps = {r["agent"]: corta(r.get("replica"), 5000) for r in ok}
     cabe = max(1500, (teto - sum(map(_b, reps.values()))) // max(1, len(ok)))
     return "\n\n".join(f"=== {_nome(m, r['agent'])}: primeira resposta\n{corta(r['text'], cabe)}"
-                       + (f"\n\n--- {_nome(m, r['agent'])}: réplica\n{reps[r['agent']]}" if reps[r["agent"]] else "") for r in ok)
+                       + (f"\n\n--- {_nome(m, r['agent'])}: réplica\n{reps[r['agent']]}" if reps[r["agent"]]
+                          else f"\n\n--- {_nome(m, r['agent'])}: não entra na réplica. Não leu as outras respostas: o silêncio não é concordância nem recusa."
+                          if r["agent"] in modelos.SEM_REPLICA else "") for r in ok)
 
 
 async def _com_teto(m, key, limite, msg, ctx):
@@ -212,7 +214,8 @@ async def passa_bola(m, task, guard, ctx, replies):
 
 
 async def replica(m, task, guard, ctx, replies, avisa=None, limite=240):
-    """Cada IA lê a resposta inteira das outras e reage. Grava em r['replica']. Devolve quantas replicaram.
+    """Cada IA lê a resposta inteira das outras e reage, menos as de modelos.SEM_REPLICA, que só são lidas. Grava em r['replica'].
+    Devolve quantas replicaram.
     limite: teto em segundos por réplica, pra uma IA lenta não prender a discussão (a síntese segue sem ela)."""
     ok = _validas(replies)
     if len(ok) < 2:
@@ -233,7 +236,7 @@ async def replica(m, task, guard, ctx, replies, avisa=None, limite=240):
         if avisa:
             avisa()
         return int(feita)
-    return sum(await asyncio.gather(*(uma(r) for r in ok)))
+    return sum(await asyncio.gather(*(uma(r) for r in ok if r["agent"] not in modelos.SEM_REPLICA)))
 
 
 def defeito(txt):

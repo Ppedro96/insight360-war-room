@@ -262,7 +262,7 @@ Agentes disponíveis:
 - claude (Tech Lead): síntese, arquitetura, reasoning complexo, decisões de direção
 - codex (Senior Dev): implementação, debug, patches, testes
 - antigravity (Code Reader 1M / Async): audit de código, ler codebase ou documento enorme, mapear deps, tarefas longas
-- grok (Red Team): devil's advocate, segurança, riscos, encontrar furos, viés diferente
+- grok (Red Team e decisão): SÓ em dois casos: (1) red team, quando pedem pra derrubar, atacar ou achar furo numa ideia, plano ou diagnóstico, ou quando o assunto é segurança, perda de dado ou dinheiro; (2) decisão entre caminhos, desenho ou prioridade. É o mais lento da roda: fora disso, não chame
 - cursor (Code Surgeon): revisão de código, refactor multi-arquivo, fix localizado
 - copilot (GitHub Native): git, GitHub, PRs, issues, CI, revisão de código idiomático
 - opencode (Texto mecânico): SÓ pra resumir, traduzir, classificar ou reformatar texto que já veio INTEIRO na mensagem. Não tem memória, arquivo nem ferramenta. Sempre sozinho; nunca pra código, opinião ou decisão
@@ -276,7 +276,7 @@ Responda EXATAMENTE neste formato (uma única linha):
 ROUTE: agente1[,agente2[,agente3]]
 REASON: motivo curto em 1 frase
 
-Use no MÁXIMO 3 agentes. Implementação/debug → codex. Revisão de código → cursor (e copilot se envolver git/GitHub). Audit ou material enorme → antigravity. Risco/segurança → grok. Arquitetura/decisão → claude. Pergunta simples → só 1 agente. Se múltiplos fazem sentido, liste em ordem de prioridade.
+Use no MÁXIMO 3 agentes. Implementação/debug → codex. Revisão de código → cursor (e copilot se envolver git/GitHub). Audit ou material enorme → antigravity. Red team ou risco/segurança → grok. Arquitetura/decisão → claude e grok. Implementação, debug, revisão de código comum, leitura, pesquisa e dúvida → sem grok. Pergunta simples → só 1 agente. Se múltiplos fazem sentido, liste em ordem de prioridade.
 Não responda a pergunta — só roteie."""
 
 

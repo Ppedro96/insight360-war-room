@@ -56,7 +56,7 @@ def texto(res, job):
         out.append(f'Passagem de bola: {h["de"]} chamou {h["para"]} ({h["motivo"][:200]})')
     if res.get("sintese"):
         quando = "do desempate do Fable" if decidiu else "da réplica"
-        out.append(f'## Conclusão (síntese do Opus 5.5 depois {quando})\n\n{res["sintese"]}')
+        out.append(f'## Conclusão (síntese do Opus depois {quando})\n\n{res["sintese"]}')
     elif res.get("sintese_erro"):
         e = str(res["sintese_erro"])
         out.append(f'## {e[:1].upper() + e[1:]}\n\nNada foi gravado na memória. As respostas das IAs estão abaixo.')

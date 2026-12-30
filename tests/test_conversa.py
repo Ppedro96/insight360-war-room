@@ -101,6 +101,19 @@ assert ch == [] and r["route"] == ["opencode"], (ch, r)
 r, ch, _ = roda("warroom:codex", [], bola="\n@hand-off @grok conferir risco\n@hand-off @cursor revisar")
 assert r["handoff"]["para"] == "grok" and ch == [("grok", "bola")], (r.get("handoff"), ch)
 
+# 7b. o Grok responde e as outras leem e criticam, mas ele não faz réplica; a síntese é avisada de que silêncio não é concordância
+SIM = "RECOMENDAÇÃO: ok\nIMPASSE: não"
+for rota, quem in ((("claude", "grok"), {"claude"}), (("grok", "claude", "codex"), {"claude", "codex"})):
+    r, ch, _ = roda("warroom", [SIM], rota=rota)
+    g = next(x for x in r["responses"] if x["agent"] == "grok")
+    assert set(ch) == {(k, "replica") for k in quem} and len(ch) == len(quem) and r["replicas"] == len(quem) and r["sintese"], (rota, ch, r)
+    assert g["text"] and "replica" not in g and "replica_erro" not in g, g
+    d = conversa._discussao(REAL, r["responses"], 50000)
+    assert "Grok: não entra na réplica" in d and "Claude: não entra" not in d and "primeira de grok" in d and "replica de claude" in d, d
+assert "não entra na réplica" not in conversa._discussao(REAL, [{"agent": "codex", "text": "x", "replica_erro": "timeout"}], 5000)
+r, ch, _ = roda("warroom", [S1, S2], rota=("claude", "grok"))  # se travar, ele ainda fecha a parte dele depois do Fable
+assert ("grok", "fecho") in ch and ("grok", "replica") not in ch, ch
+
 # 8. leitura da linha IMPASSE
 for bruto, espera in (("x\nIMPASSE: não", None), ("x\nIMPASSE: Não.", None), ("x\n**IMPASSE**: sim — ponto A", "ponto A"),
                       ("x\nIMPASSE: sim", "as IAs não fecharam uma posição comum"), ("x sem linha", None)):
@@ -240,4 +253,4 @@ try:
     assert len(c) <= 3800 and "result.json do job" in c, c
 finally:
     qdrant.memoria_salvar = qdrant_real
-print("ok: 17 casos")
+print("ok: 18 casos")
