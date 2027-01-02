@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Optional, Callable, Awaitable
@@ -25,6 +26,8 @@ Path(SANDBOX_CWD).mkdir(parents=True, exist_ok=True)
 
 def build_prompt(persona: Persona, recent_chat: str, sender: str,
                   message: str, qdrant_context: str = "") -> str:
+    if persona.adapter == "xai_image":
+        return re.sub(r"^@grok-imagine\b[\s:,]*", "", message.strip(), flags=re.I)
     return SYSTEM_PROMPT_TEMPLATE.format(
         name=persona.name,
         role=persona.role,
@@ -52,6 +55,8 @@ def build_freeforall_prompt(persona: Persona, recent_chat: str, sender: str,
 def build_handoff_prompt(persona: Persona, recent_chat: str,
                           original_message: str, from_agent: str,
                           handoff_reason: str, qdrant_context: str = "") -> str:
+    if persona.adapter == "xai_image":
+        return "\n\n".join(filter(None, (handoff_reason.strip(), original_message.strip())))
     return HANDOFF_PROMPT_TEMPLATE.format(
         name=persona.name,
         role=persona.role,
@@ -249,8 +254,7 @@ async def invoke_xai_image(
 ) -> tuple[str, float, Optional[str]]:
     """Gera imagem via API xAI grok-2-image. Salva PNG em ~/insight360/war-room/output/.
     Retorna path do arquivo gerado como 'texto' da resposta.
-    
-    O prompt passado é o user message — extrai-se a parte relevante (depois de "Mensagem do Pedro:").
+
     """
     api_key = os.environ.get("XAI_API_KEY")
     if not api_key:
@@ -258,10 +262,7 @@ async def invoke_xai_image(
                 "XAI_API_KEY não definida — adicione no ~/insight360/war-room/.env. "
                 "Obter em https://console.x.ai/")
 
-    # Extrair só a query relevante (último bloco "Mensagem do Pedro: ..." se houver)
-    import re as _re
-    m = _re.search(r"Mensagem do \w+:\s*(.+?)(?:\n\nSua resposta|$)", prompt, _re.DOTALL)
-    image_prompt = (m.group(1).strip() if m else prompt)[:1024]
+    image_prompt = prompt[:1024]
 
     output_dir = Path.home() / "insight360" / "war-room" / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -524,19 +525,37 @@ async def _invoke_subprocess_streaming_once(
                 if final:
                     full_text = final
 
+    stderr_ini = bytearray()
+
+    async def read_stderr():
+        while chunk := await proc.stderr.read(65536):
+            stderr_ini.extend(chunk[:1200 - len(stderr_ini)])
+
+    async def read_ate_sair():
+        await read_stream()
+        await proc.wait()
+
+    leitor_err = asyncio.create_task(read_stderr())
     try:
-        await asyncio.wait_for(read_stream(), timeout=persona.timeout)
-        await proc.wait()
+        await asyncio.wait_for(read_ate_sair(), timeout=persona.timeout)
+        # Um filho do CLI pode herdar o stderr e segurar o pipe aberto: o resultado não espera por ele.
+        await asyncio.wait({leitor_err}, timeout=2)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
         err = f"timeout {persona.timeout}s"
     except Exception as e:
         err = f"erro stream: {type(e).__name__}: {e}"
+    finally:
+        leitor_err.cancel()
+        await asyncio.gather(leitor_err, return_exceptions=True)
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
 
-    if not err and proc.returncode and proc.returncode != 0:
-        stderr_bytes = await proc.stderr.read() if proc.stderr else b""
-        err = f"exit {proc.returncode}: {stderr_bytes.decode(errors='replace')[:300]}"
+    if not err and proc.returncode:
+        err = f"exit {proc.returncode}: {stderr_ini.decode(errors='replace')[:300]}"
 
     return (full_text, time.monotonic() - start, err)
 

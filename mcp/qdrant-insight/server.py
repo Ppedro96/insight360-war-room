@@ -8,7 +8,9 @@ Two tools:
 
 Endpoint configurável via env INSIGHT_QDRANT_BASE.
 """
+import json
 import os
+from pathlib import Path
 import sys
 import requests
 from typing import Optional
@@ -18,6 +20,16 @@ BASE_URL = os.environ.get("INSIGHT_QDRANT_BASE") or os.environ.get("QDRANT_BASE"
 TIMEOUT = int(os.environ.get("INSIGHT_QDRANT_TIMEOUT", "30"))
 
 mcp = FastMCP("qdrant-insight")
+
+
+def _memory_headers(scope: str) -> dict:
+    default = Path.home() / "mcp/qdrant-insight/memory-auth.json"
+    path = Path(os.environ.get("INSIGHT_MEMORY_AUTH_FILE", default))
+    try:
+        key = json.loads(path.read_text()).get(scope)
+    except (OSError, ValueError, AttributeError):
+        key = None
+    return {"X-Insight-Memory-Key": key} if key else {}
 
 
 @mcp.tool()
@@ -67,6 +79,7 @@ def memoria_buscar(
     r = requests.post(
         f"{BASE_URL}/webhook/memoria-buscar",
         json=payload,
+        headers=_memory_headers("read"),
         timeout=TIMEOUT,
     )
     r.raise_for_status()
@@ -114,6 +127,7 @@ def memoria_salvar(
     r = requests.post(
         f"{BASE_URL}/webhook/memoria-salvar",
         json=payload,
+        headers=_memory_headers("write"),
         timeout=TIMEOUT,
     )
     r.raise_for_status()

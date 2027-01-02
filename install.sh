@@ -68,6 +68,7 @@ section "4. MCP qdrant-insight (stdio Python)"
 MCP_DIR="$HOME/mcp/qdrant-insight"
 mkdir -p "$MCP_DIR"
 cp -f mcp/qdrant-insight/server.py "$MCP_DIR/"
+ln -sfn "$REPO_DIR/.env" "$MCP_DIR/war-room.env"
 cp -f mcp/qdrant-insight/run.sh "$MCP_DIR/"
 chmod +x "$MCP_DIR/run.sh"
 if [ ! -d "$MCP_DIR/.venv" ]; then
@@ -149,7 +150,8 @@ for sub in [".gemini/settings.json", ".gemini/antigravity-cli/settings.json"]:
     cfg = {}
     if p.exists():
         try: cfg = json.loads(p.read_text())
-        except: cfg = {}
+        except (ValueError, OSError):
+            continue
     cfg.setdefault("mcpServers", {})
     key = "serverUrl" if "antigravity" in sub else "command"
     if "qdrant-insight" not in cfg["mcpServers"]:
@@ -182,17 +184,12 @@ if p.parent.exists():
     cfg = {}
     if p.exists():
         try: cfg = json.loads(p.read_text())
-        except: cfg = {}
-    cfg.setdefault("mcp", {})
-    if "qdrant-insight" not in cfg["mcp"]:
-        cfg["mcp"]["qdrant-insight"] = {
-            "type": "local",
-            "command": [f"{os.environ['HOME']}/mcp/qdrant-insight/run.sh"],
-        }
+        except (ValueError, OSError):
+            raise SystemExit(0)
+    if "qdrant-insight" in cfg.get("mcp", {}):
+        del cfg["mcp"]["qdrant-insight"]
         p.write_text(json.dumps(cfg, indent=2))
-        print("  ✓ opencode: qdrant-insight adicionado")
-    else:
-        print("  ✓ opencode: qdrant-insight já configurado")
+        print("  ✓ opencode: qdrant-insight tirado (modelo grátis de fora não leva a memória)")
 PYEOF
 
 # Cursor: ~/.cursor/mcp.json (schema mcpServers) + enable (aprova persistente).
@@ -206,7 +203,8 @@ p.parent.mkdir(parents=True, exist_ok=True)
 cfg = {}
 if p.exists():
     try: cfg = json.loads(p.read_text())
-    except: cfg = {}
+    except (ValueError, OSError):
+        raise SystemExit(0)
 cfg.setdefault("mcpServers", {})
 h = os.environ["HOME"]
 cfg["mcpServers"].setdefault("qdrant-insight", {"command": f"{h}/mcp/qdrant-insight/run.sh"})
